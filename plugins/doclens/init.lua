@@ -7,12 +7,12 @@ local config = require "core.config"
 local keymap = require "core.keymap"
 local storage = require "core.storage"
 local style = require "core.style"
-local RootView = require "core.rootview"
 local StatusView = require "core.statusview"
 local MenuView = require "core.menuview"
 
 local DocLensView = require "plugins.doclens.view"
 local exact_backend = require "plugins.doclens.exact_backend"
+local host_compat = require "plugins.doclens.host_compat"
 
 config.plugins.doclens = common.merge({
   enabled = true,
@@ -21,6 +21,7 @@ config.plugins.doclens = common.merge({
   show_revisions = false,
   exact_backend = "auto",
   render_scale = "1.5",
+  canvas_memory_budget_mb = "128",
   auto_reload = true,
   handle_pdf = true,
 }, config.plugins.doclens)
@@ -116,9 +117,13 @@ local function open_document(filename, opts)
   end
 
   local mode = opts.mode or resolve_open_mode(abs_path, opts.source or "internal")
+  local show_rev = cfg.show_revisions == true
+  if opts.show_revisions ~= nil then
+    show_rev = opts.show_revisions == true
+  end
   local view = DocLensView(abs_path, {
     mode = mode,
-    show_revisions = cfg.show_revisions == true,
+    show_revisions = show_rev,
     on_mode_changed = save_last_mode,
   })
   local node = core.root_view:get_active_node_default()
@@ -129,46 +134,37 @@ local function open_document(filename, opts)
 end
 
 --------------------------------------------------------------------------------
--- Intercept core.open_file & IPC single-instance OS file opens
+-- Guarded host compatibility layer (core.open_file, scoped core.open_doc, shutdown)
 --------------------------------------------------------------------------------
-local bypass_doclens_open = false
-
-local orig_core_open_file = core.open_file
-function core.open_file(filename)
-  if not bypass_doclens_open and cfg.enabled and DocLensView.is_supported(filename, cfg.handle_pdf) then
-    local k = norm_key(filename)
-    local abs_k = norm_key(system.absolute_path(filename) or filename)
-    local is_cli_os = pending_cli_os_files[k] or pending_cli_os_files[abs_k]
-    pending_cli_os_files[k] = nil
-    pending_cli_os_files[abs_k] = nil
-    return open_document(filename, { source = is_cli_os and "os" or "internal" })
-  end
-  return orig_core_open_file(filename)
+local function consume_cli_os_flag(filename)
+  local k = norm_key(filename)
+  local abs_k = norm_key(system.absolute_path(filename) or filename)
+  local is_cli_os = pending_cli_os_files[k] or pending_cli_os_files[abs_k]
+  pending_cli_os_files[k] = nil
+  pending_cli_os_files[abs_k] = nil
+  return is_cli_os == true
 end
 
--- Redirect single-instance OS "Open With" requests coming through plugins.ipc
--- (ipc calls core.root_view:open_doc(core.open_doc(file)) directly).
-local orig_core_open_doc = core.open_doc
-function core.open_doc(filename)
-  if not bypass_doclens_open and cfg.enabled and type(filename) == "string"
-     and DocLensView.is_supported(filename, cfg.handle_pdf)
-  then
-    return {
-      __doclens_redirect = true,
-      abs_filename = to_abs_normalized(filename),
-      source = "os",
-    }
-  end
-  return orig_core_open_doc(filename)
-end
+host_compat.install({
+  is_enabled = function() return cfg.enabled == true end,
+  is_supported = function(filename) return DocLensView.is_supported(filename, cfg.handle_pdf) end,
+  open_document = open_document,
+  consume_cli_os_flag = consume_cli_os_flag,
+  to_abs_normalized = to_abs_normalized,
+})
 
-local orig_rootview_open_doc = RootView.open_doc
-function RootView:open_doc(doc)
-  if type(doc) == "table" and doc.__doclens_redirect then
-    return open_document(doc.abs_filename, { source = doc.source or "os" })
+host_compat.register_shutdown(function()
+  if core.root_view and core.root_view.root_node then
+    for _, v in ipairs(core.root_view.root_node:get_children()) do
+      if v:is(DocLensView) and v.dispose then
+        pcall(v.dispose, v)
+      end
+    end
   end
-  return orig_rootview_open_doc(self, doc)
-end
+  if type(exact_backend.shutdown_worker) == "function" then
+    pcall(exact_backend.shutdown_worker)
+  end
+end)
 
 --------------------------------------------------------------------------------
 -- Commands, Keybindings, TreeView Context Menu, View Menu & StatusView
@@ -345,7 +341,7 @@ config.plugins.doclens.config_spec = {
   },
   {
     label = "Show Revisions & Comments by Default",
-    description = "Display tracked changes ({++ins++} / {--del--}), comments, and footnotes in Reading Mode.",
+    description = "Display tracked changes ({++ins++} / {--del--}) and comments in Reading Mode, and include Word native markup when exporting Exact Layout PDFs.",
     path = "show_revisions",
     type = "toggle",
     default = false,
@@ -376,6 +372,19 @@ config.plugins.doclens.config_spec = {
     },
   },
   {
+    label = "Exact Mode Canvas Memory Budget",
+    description = "Maximum decoded page bitmap memory kept in RAM before LRU eviction (MiB).",
+    path = "canvas_memory_budget_mb",
+    type = "selection",
+    default = "128",
+    values = {
+      { "64 MiB (Low Memory)", "64" },
+      { "128 MiB (Balanced)", "128" },
+      { "256 MiB (Large Documents)", "256" },
+      { "512 MiB (Ultra)", "512" },
+    },
+  },
+  {
     label = "Auto Reload Modified Documents",
     description = "Automatically refresh preview when the underlying .docx / .doc / .pdf changes on disk.",
     path = "auto_reload",
@@ -395,12 +404,6 @@ return {
   View = DocLensView,
   open = open_document,
   resolve_open_mode = resolve_open_mode,
-  open_as_raw_text = function(path)
-    bypass_doclens_open = true
-    local ok, res = pcall(orig_core_open_file, path)
-    bypass_doclens_open = false
-    if not ok then error(res) end
-    return res
-  end,
+  open_as_raw_text = host_compat.open_raw_file,
   clear_cache = exact_backend.clear_cache,
 }

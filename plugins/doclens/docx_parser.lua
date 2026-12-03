@@ -12,6 +12,23 @@ local LOCALIZED_HEADING_PREFIXES = {
   "heading", "标题", "見出し", "제목", "überschrift", "titre", "título", "titolo"
 }
 
+local SUPPORTED_MC_URIS = {
+  ["http://schemas.openxmlformats.org/wordprocessingml/2006/main"] = true,
+  ["http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"] = true,
+  ["http://schemas.openxmlformats.org/drawingml/2006/main"] = true,
+  ["http://schemas.openxmlformats.org/officeDocument/2006/math"] = true,
+  ["http://schemas.microsoft.com/office/word/2010/wordprocessingShape"] = true,
+  ["http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"] = true,
+  ["http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"] = true,
+  ["http://schemas.openxmlformats.org/drawingml/2006/picture"] = true,
+  ["urn:schemas-microsoft-com:vml"] = true,
+}
+
+local SUPPORTED_MC_PREFIXES = {
+  w = true, wp = true, a = true, m = true,
+  wps = true, wpg = true, wpc = true, pic = true, v = true,
+}
+
 local NAMED_ENTITIES = {
   amp = "&",
   lt = "<",
@@ -89,32 +106,364 @@ function parser.detect_format(path)
   return "unknown"
 end
 
----Extract an OOXML zip package into out_dir using OS-native archive tools (tar/unzip).
+---Extract an OOXML zip package into out_dir safely using OS-native archive tools.
+---Performs pure-Lua Central Directory pre-inspection BEFORE extraction to block
+---ZIP Slip path traversal, symlinks/reparse points, and decompression bombs, then
+---extracts into a sibling temp directory and atomically replaces out_dir.
 ---Yields cooperatively when invoked from a Pragtical coroutine.
 ---@param docx_path string
+---@param limits? table
+---@return boolean ok
+---@return table|string info_or_err
+local function read_u16_le(buf, pos)
+  local b1, b2 = buf:byte(pos, pos + 1)
+  if not b1 or not b2 then return nil end
+  return b1 + b2 * 256
+end
+
+local function read_u32_le(buf, pos)
+  local b1, b2, b3, b4 = buf:byte(pos, pos + 3)
+  if not b1 or not b2 or not b3 or not b4 then return nil end
+  return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+end
+
+local function rm_rf(path)
+  local info = system.get_file_info(path)
+  if not info then return end
+  if info.type ~= "dir" then
+    pcall(os.remove, path)
+    return
+  end
+  for _, name in ipairs(system.list_dir(path) or {}) do
+    rm_rf(path .. PATHSEP .. name)
+  end
+  pcall(system.rmdir, path)
+end
+
+local function is_unsafe_zip_entry_name(raw_name)
+  if type(raw_name) ~= "string" or #raw_name == 0 then
+    return true, "empty entry name"
+  end
+  if raw_name:find("\0", 1, true) then
+    return true, "NUL byte in entry name"
+  end
+  local norm = raw_name:gsub("\\", "/")
+  if norm:sub(1, 1) == "/" or norm:match("^[%a]:") then
+    return true, "absolute path entry: " .. raw_name
+  end
+  if norm == ".." or norm:match("^%.%./") or norm:match("/%.%./") or norm:match("/%.%.$") then
+    return true, "path traversal entry: " .. raw_name
+  end
+  return false
+end
+
+---Inspect a ZIP archive's Central Directory without extracting any files.
+---@param zip_path string
+---@param limits? { max_entries?: integer, max_total_uncompressed?: integer, max_entry_uncompressed?: integer, max_compression_ratio?: number }
+---@return boolean ok
+---@return table|string info_or_err
+function parser.inspect_zip(zip_path, limits)
+  limits = limits or {}
+  local max_entries = limits.max_entries or 2000
+  local max_total_uncompressed = limits.max_total_uncompressed or (200 * 1024 * 1024)
+  local max_entry_uncompressed = limits.max_entry_uncompressed or (64 * 1024 * 1024)
+  local max_compression_ratio = limits.max_compression_ratio or 200
+
+  local fh, err = io.open(zip_path, "rb")
+  if not fh then
+    return false, "cannot open archive: " .. tostring(err)
+  end
+
+  local file_size = fh:seek("end")
+  if not file_size or file_size < 22 then
+    fh:close()
+    return false, "archive too small or unreadable"
+  end
+
+  local tail_len = math.min(file_size, 65557)
+  fh:seek("set", file_size - tail_len)
+  local tail = fh:read(tail_len)
+  if not tail or #tail < 22 then
+    fh:close()
+    return false, "failed to read archive trailer"
+  end
+
+  local eocd_pos
+  for pos = #tail - 21, 1, -1 do
+    if tail:byte(pos) == 0x50 and tail:byte(pos + 1) == 0x4B
+       and tail:byte(pos + 2) == 0x05 and tail:byte(pos + 3) == 0x06
+    then
+      local comment_len = read_u16_le(tail, pos + 20)
+      if comment_len and (pos + 21 + comment_len == #tail) then
+        eocd_pos = pos
+        break
+      end
+    end
+  end
+
+  if not eocd_pos then
+    fh:close()
+    return false, "missing ZIP End of Central Directory record"
+  end
+
+  local disk_num = read_u16_le(tail, eocd_pos + 4)
+  local cd_disk = read_u16_le(tail, eocd_pos + 6)
+  local entries_disk = read_u16_le(tail, eocd_pos + 8)
+  local entry_count = read_u16_le(tail, eocd_pos + 10)
+  local cd_size = read_u32_le(tail, eocd_pos + 12)
+  local cd_offset = read_u32_le(tail, eocd_pos + 16)
+
+  if not (disk_num and cd_disk and entries_disk and entry_count and cd_size and cd_offset) then
+    fh:close()
+    return false, "corrupt ZIP EOCD header"
+  end
+  if disk_num ~= 0 or cd_disk ~= 0 or entries_disk ~= entry_count then
+    fh:close()
+    return false, "multi-disk ZIP archives are not supported"
+  end
+  if entry_count == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF then
+    fh:close()
+    return false, "ZIP64 / oversized archive rejected"
+  end
+  if entry_count > max_entries then
+    fh:close()
+    return false, string.format("too many archive entries (%d > %d)", entry_count, max_entries)
+  end
+  if cd_size > 16 * 1024 * 1024 or cd_offset + cd_size > file_size then
+    fh:close()
+    return false, "invalid Central Directory bounds"
+  end
+
+  fh:seek("set", cd_offset)
+  local cd = fh:read(cd_size)
+  if not cd or #cd < cd_size then
+    fh:close()
+    return false, "failed to read ZIP Central Directory"
+  end
+
+  local function verify_central_directory()
+    local off = 1
+    local seen = 0
+    local total_uncompressed = 0
+
+    while seen < entry_count do
+      if off + 45 > #cd then
+        return false, "truncated Central Directory entry"
+      end
+      if cd:byte(off) ~= 0x50 or cd:byte(off + 1) ~= 0x4B
+         or cd:byte(off + 2) ~= 0x01 or cd:byte(off + 3) ~= 0x02
+      then
+        return false, "invalid Central Directory entry signature"
+      end
+
+      local ver_made_by = read_u16_le(cd, off + 4)
+      local comp_size = read_u32_le(cd, off + 20)
+      local uncomp_size = read_u32_le(cd, off + 24)
+      local name_len = read_u16_le(cd, off + 28)
+      local extra_len = read_u16_le(cd, off + 30)
+      local comment_len = read_u16_le(cd, off + 32)
+      local ext_attr = read_u32_le(cd, off + 38)
+      local local_header_off = read_u32_le(cd, off + 42)
+
+      if off + 45 + name_len + extra_len + comment_len > #cd then
+        return false, "truncated Central Directory variable fields"
+      end
+
+      if comp_size == 0xFFFFFFFF or uncomp_size == 0xFFFFFFFF or local_header_off == 0xFFFFFFFF then
+        return false, "ZIP64 entry size rejected"
+      end
+
+      local raw_name = cd:sub(off + 46, off + 45 + name_len)
+      local unsafe, ureason = is_unsafe_zip_entry_name(raw_name)
+      if unsafe then
+        return false, ureason
+      end
+
+      -- Verify Local File Header consistency against Central Directory record
+      if not local_header_off or local_header_off + 30 > file_size then
+        return false, string.format("invalid Local File Header offset (%s)", raw_name)
+      end
+      fh:seek("set", local_header_off)
+      local lfh = fh:read(30)
+      if not lfh or #lfh < 30
+         or lfh:byte(1) ~= 0x50 or lfh:byte(2) ~= 0x4B
+         or lfh:byte(3) ~= 0x03 or lfh:byte(4) ~= 0x04
+      then
+        return false, string.format("invalid Local File Header signature (%s)", raw_name)
+      end
+      local lfh_flags = read_u16_le(lfh, 7)
+      local lfh_comp = read_u32_le(lfh, 19)
+      local lfh_uncomp = read_u32_le(lfh, 23)
+      local lfh_name_len = read_u16_le(lfh, 27)
+      if not lfh_flags or not lfh_comp or not lfh_uncomp or not lfh_name_len
+         or local_header_off + 30 + lfh_name_len > file_size
+      then
+        return false, string.format("corrupt Local File Header (%s)", raw_name)
+      end
+      local lfh_name = lfh_name_len > 0 and (fh:read(lfh_name_len) or "") or ""
+      if lfh_name ~= raw_name then
+        return false, string.format("Local File Header filename mismatch (%s vs %s)", raw_name, lfh_name)
+      end
+      local has_data_descriptor = (math.floor(lfh_flags / 8) % 2) == 1
+      if not has_data_descriptor and (lfh_comp ~= comp_size or lfh_uncomp ~= uncomp_size) then
+        return false, string.format("Local File Header size mismatch (%s)", raw_name)
+      end
+
+      local host_os = math.floor(ver_made_by / 256)
+      if host_os == 3 then
+        local unix_mode = math.floor(ext_attr / 65536) % 65536
+        local ftype = math.floor(unix_mode / 4096)
+        if ftype == 10 or ftype == 1 or ftype == 2 or ftype == 6 or ftype == 12 then
+          return false, string.format("symlink or special file rejected (%s)", raw_name)
+        end
+      elseif host_os == 0 or host_os == 10 or host_os == 14 then
+        if (ext_attr % 2048) >= 1024 then
+          return false, string.format("reparse point / symlink rejected (%s)", raw_name)
+        end
+      end
+
+      if uncomp_size > max_entry_uncompressed then
+        return false, string.format("entry exceeds max uncompressed size (%s: %d bytes)", raw_name, uncomp_size)
+      end
+      total_uncompressed = total_uncompressed + uncomp_size
+      if total_uncompressed > max_total_uncompressed then
+        return false, string.format("archive uncompressed size exceeds limit (%d bytes)", total_uncompressed)
+      end
+      if uncomp_size > 1024 * 1024 then
+        if comp_size == 0 or (uncomp_size / comp_size) > max_compression_ratio then
+          return false, string.format("suspicious compression ratio rejected (%s)", raw_name)
+        end
+      end
+
+      seen = seen + 1
+      off = off + 46 + name_len + extra_len + comment_len
+    end
+
+    return true, {
+      entries = seen,
+      total_uncompressed = total_uncompressed,
+    }
+  end
+
+  local ok_cd, res_cd = verify_central_directory()
+  fh:close()
+  return ok_cd, res_cd
+end
+
+local function audit_extracted_dir(root_dir, limits)
+  limits = limits or {}
+  local max_entries = limits.max_entries or 2000
+  local max_total = limits.max_total_uncompressed or (200 * 1024 * 1024)
+  local max_entry = limits.max_entry_uncompressed or (64 * 1024 * 1024)
+  local norm_root = common.normalize_path(root_dir)
+  local file_count = 0
+  local total_bytes = 0
+
+  local function walk_dir(dir)
+    for _, name in ipairs(system.list_dir(dir) or {}) do
+      if name == "" or name == "." or name == ".." or name:find("\0", 1, true) then
+        return false, "invalid extracted directory entry: " .. tostring(name)
+      end
+      local full = dir .. PATHSEP .. name
+      local norm_full = common.normalize_path(full)
+      if not norm_full or not common.path_belongs_to(norm_full, norm_root) then
+        return false, "extracted path escapes cache directory: " .. tostring(full)
+      end
+      local info = system.get_file_info(full)
+      if not info or (info.type ~= "file" and info.type ~= "dir") then
+        return false, "non-regular file rejected after extraction: " .. tostring(full)
+      end
+      file_count = file_count + 1
+      if file_count > max_entries then
+        return false, string.format("extracted entry count exceeds limit (%d > %d)", file_count, max_entries)
+      end
+      if info.type == "file" then
+        local sz = tonumber(info.size) or 0
+        if sz > max_entry then
+          return false, string.format("extracted file exceeds size limit (%s: %d bytes)", name, sz)
+        end
+        total_bytes = total_bytes + sz
+        if total_bytes > max_total then
+          return false, string.format("extracted archive size exceeds limit (%d bytes)", total_bytes)
+        end
+      else
+        local ok_sub, serr = walk_dir(full)
+        if not ok_sub then return false, serr end
+      end
+    end
+    return true
+  end
+
+  local ok_w, werr = walk_dir(root_dir)
+  if not ok_w then return false, werr end
+  return true, { entries = file_count, total_bytes = total_bytes }
+end
+
+---Extract an OOXML zip package into out_dir using OS-native archive tools (tar/unzip)
+---after Central Directory security validation and via an atomic temp directory swap.
+---@param docx_path string
 ---@param out_dir string
+---@param limits? table
 ---@return boolean ok
 ---@return string? err
-function parser.unzip(docx_path, out_dir)
-  common.mkdirp(out_dir)
+function parser.unzip(docx_path, out_dir, limits)
+  local ok_ins, ins_err = parser.inspect_zip(docx_path, limits)
+  if not ok_ins then
+    return false, "Security check failed: " .. tostring(ins_err)
+  end
+
+  local parent = common.dirname(out_dir)
+  if parent then common.mkdirp(parent) end
+
+  local tmp_dir = string.format(
+    "%s.tmp_%d_%d",
+    out_dir,
+    math.floor((system.get_time() or 0) * 1000) % 1000000,
+    math.random(1000, 9999)
+  )
+  rm_rf(tmp_dir)
+  common.mkdirp(tmp_dir)
+
   local cmd
   if PLATFORM == "Windows" then
-    cmd = { "tar", "-xf", docx_path, "-C", out_dir }
+    cmd = { "tar", "-xf", docx_path, "-C", tmp_dir }
   else
-    cmd = { "unzip", "-oq", docx_path, "-d", out_dir }
+    cmd = { "unzip", "-oq", docx_path, "-d", tmp_dir }
   end
 
   local proc, err = process.start(cmd)
   if not proc and PLATFORM ~= "Windows" then
-    proc, err = process.start({ "tar", "-xf", docx_path, "-C", out_dir })
+    proc, err = process.start({ "tar", "-xf", docx_path, "-C", tmp_dir })
   end
   if not proc then
+    rm_rf(tmp_dir)
     return false, err or "failed to spawn archive extractor"
   end
   local rc = proc:wait(process.WAIT_INFINITE)
   if rc ~= 0 then
     local stderr = proc.stderr and proc.stderr:read("all") or ""
+    rm_rf(tmp_dir)
     return false, string.format("archive extraction failed (exit %s): %s", tostring(rc), stderr)
+  end
+
+  local ok_aud, aud_err = audit_extracted_dir(tmp_dir, limits)
+  if not ok_aud then
+    rm_rf(tmp_dir)
+    return false, "Post-extraction security check failed: " .. tostring(aud_err)
+  end
+
+  rm_rf(out_dir)
+  local ok_mv, mv_err = os.rename(tmp_dir, out_dir)
+  if not ok_mv then
+    if coroutine.isyieldable() then
+      coroutine.yield(0.05)
+      rm_rf(out_dir)
+      ok_mv, mv_err = os.rename(tmp_dir, out_dir)
+    end
+    if not ok_mv then
+      rm_rf(tmp_dir)
+      return false, "failed to move extracted cache into place: " .. tostring(mv_err)
+    end
   end
   return true
 end
@@ -372,7 +721,109 @@ local function parse_rels(path)
   return rels
 end
 
-local function collect_plain_text(node)
+local function extract_xmlns_map(node, base)
+  local map = {}
+  if base then
+    for k, v in pairs(base) do map[k] = v end
+  end
+  if type(node) == "table" and type(node.attrs) == "table" then
+    for k, v in pairs(node.attrs) do
+      local pfx = k:match("^xmlns:([%w_.-]+)$")
+      if pfx then
+        map[pfx] = v
+      end
+    end
+  end
+  return map
+end
+
+local function choice_requires_supported(ch_node, ns_map)
+  if type(ch_node) ~= "table" or type(ch_node.attrs) ~= "table" then
+    return false
+  end
+  local req = ch_node.attrs["Requires"]
+  if type(req) ~= "string" or req:match("^%s*$") then
+    return false
+  end
+  local local_ns = extract_xmlns_map(ch_node, ns_map)
+  for pfx in req:gmatch("%S+") do
+    local uri = local_ns[pfx]
+    if uri then
+      if not SUPPORTED_MC_URIS[uri] then
+        return false
+      end
+    else
+      if not SUPPORTED_MC_PREFIXES[pfx] then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+local function branch_has_extractable_content(branch)
+  if type(branch) ~= "table" then return false end
+  local blip = first_descendant(branch, "a:blip")
+  if blip and blip.attrs["r:embed"] then return true end
+  local vml = first_descendant(branch, "v:imagedata")
+  if vml and (vml.attrs["r:id"] or vml.attrs["o:relid"]) then return true end
+  if first_descendant(branch, "w:txbxContent") then return true end
+  if first_descendant(branch, "w:t") or first_descendant(branch, "w:delText") then return true end
+  if first_descendant(branch, "w:tbl") then return true end
+  if first_descendant(branch, "m:oMath") or first_descendant(branch, "m:oMathPara") then return true end
+  return false
+end
+
+local function select_alternate_content(ac_node, ns_map)
+  local local_ns = extract_xmlns_map(ac_node, ns_map)
+  local choices = find_children(ac_node, "mc:Choice")
+  local fallback = find_child(ac_node, "mc:Fallback")
+  local first_supported
+  for _, ch in ipairs(choices) do
+    if choice_requires_supported(ch, local_ns) then
+      if branch_has_extractable_content(ch) then
+        return ch
+      end
+      first_supported = first_supported or ch
+    end
+  end
+  return fallback or first_supported
+end
+
+local function collect_omml_preview(math_node)
+  local parts = {}
+  local function walk_m(n)
+    if type(n) ~= "table" then return end
+    if n.tag == "m:t" then
+      for _, s in ipairs(n.children or {}) do
+        if type(s) == "string" then parts[#parts + 1] = s end
+      end
+      return
+    elseif n.tag == "m:f" then
+      local num = find_child(n, "m:num")
+      local den = find_child(n, "m:den")
+      if num then walk_m(num) end
+      parts[#parts + 1] = "/"
+      if den then walk_m(den) end
+      return
+    elseif n.tag == "m:sup" then
+      parts[#parts + 1] = "^"
+    elseif n.tag == "m:sub" then
+      parts[#parts + 1] = "_"
+    end
+    for _, ch in ipairs(n.children or {}) do
+      if type(ch) == "table" then walk_m(ch) end
+    end
+  end
+  walk_m(math_node)
+  local txt = trim(table.concat(parts):gsub("%s+", " "))
+  if #txt > 120 then
+    txt = txt:sub(1, 117) .. "..."
+  end
+  return txt
+end
+
+local function collect_plain_text(node, ns_map)
   local parts = {}
   local function walk(n)
     for _, ch in ipairs(n.children or {}) do
@@ -381,6 +832,9 @@ local function collect_plain_text(node)
           for _, t in ipairs(ch.children or {}) do
             if type(t) == "string" then parts[#parts + 1] = t end
           end
+        elseif ch.tag == "mc:AlternateContent" then
+          local chosen = select_alternate_content(ch, ns_map)
+          if chosen then walk(chosen) end
         elseif ch.tag ~= "mc:Fallback" then
           walk(ch)
         end
@@ -398,6 +852,7 @@ local function parse_notes(path, item_tag)
   local root = parse_xml(xml)
   local container = find_child(root, item_tag == "w:footnote" and "w:footnotes" or "w:comments")
   if not container then return notes end
+  local ns_map = extract_xmlns_map(container)
   for _, item in ipairs(find_children(container, item_tag)) do
     local id = item.attrs["w:id"]
     local n_id = id and tonumber(id)
@@ -405,7 +860,7 @@ local function parse_notes(path, item_tag)
       notes[#notes + 1] = {
         id = id,
         author = item.attrs["w:author"],
-        text = collect_plain_text(item),
+        text = collect_plain_text(item, ns_map),
       }
     end
   end
@@ -432,14 +887,13 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
   local footnotes = parse_notes(unpacked_dir .. "/word/footnotes.xml", "w:footnote")
   local comments = parse_notes(unpacked_dir .. "/word/comments.xml", "w:comment")
 
-  -- Strip mc:Fallback before parsing so alternate shape representations never duplicate text
-  doc_xml = doc_xml:gsub("<mc:Fallback>.-</mc:Fallback>", "")
   local root = parse_xml(doc_xml)
   local w_doc = find_child(root, "w:document")
   local body = w_doc and find_child(w_doc, "w:body")
   if not body then
     return nil, "invalid document.xml: missing w:body"
   end
+  local doc_ns = extract_xmlns_map(w_doc)
 
   local lines = {}
   local outline = {}
@@ -449,10 +903,15 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
     merged_tables = 0,
     images = 0,
     revisions = 0,
+    equations = 0,
+    complex_objects = 0,
     comments = #comments,
     footnotes = #footnotes,
   }
   local ordered_counters = {}
+  local emitted_block_formula_notice = false
+  local page_hint = 1
+  local last_break_explicit = false
 
   local render_para
 
@@ -461,6 +920,55 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
     if not el then return false end
     local val = el.attrs["w:val"]
     return val ~= "0" and val ~= "false"
+  end
+
+  local function extract_visual_node(vnode, extra_blocks)
+    local target_node = vnode
+    if vnode.tag == "mc:AlternateContent" then
+      target_node = select_alternate_content(vnode, doc_ns)
+      if not target_node then return end
+    end
+
+    local extracted = false
+    local blip = first_descendant(target_node, "a:blip")
+    local rel_id = blip and blip.attrs["r:embed"]
+    if not rel_id then
+      local vml = first_descendant(target_node, "v:imagedata")
+      rel_id = vml and (vml.attrs["r:id"] or vml.attrs["o:relid"])
+    end
+    if rel_id then
+      local target = rels[rel_id]
+      if target and not target:match("^https?://") then
+        if not target:match("^word/") then target = "word/" .. target end
+        local alt = target:match("([^/\\]+)$") or target
+        extra_blocks[#extra_blocks + 1] = string.format("![%s](%s)", alt, target)
+        stats.images = stats.images + 1
+        extracted = true
+      end
+    end
+
+    local txbx = first_descendant(target_node, "w:txbxContent")
+    if txbx then
+      local box_lines = {}
+      for _, bp in ipairs(find_children(txbx, "w:p")) do
+        local btxt = render_para(bp, true)
+        if btxt ~= "" then box_lines[#box_lines + 1] = "> " .. btxt end
+      end
+      if #box_lines > 0 then
+        extra_blocks[#extra_blocks + 1] = table.concat(box_lines, "\n")
+        extracted = true
+      end
+    end
+
+    local has_complex = first_descendant(target_node, "c:chart") ~= nil
+      or first_descendant(target_node, "cx:chart") ~= nil
+      or first_descendant(target_node, "dgm:relIds") ~= nil
+      or first_descendant(target_node, "o:OLEObject") ~= nil
+      or target_node.tag == "w:object"
+    if has_complex or (not extracted and (target_node.tag == "w:drawing" or vnode.tag == "w:drawing" or vnode.tag == "w:pict")) then
+      stats.complex_objects = stats.complex_objects + 1
+      extra_blocks[#extra_blocks + 1] = "> [Complex visual object (chart/SmartArt/shape) — switch to **Exact Layout** mode (`Ctrl+Shift+M`) to view accurately]"
+    end
   end
 
   local function collect_run(r_node, is_deleted)
@@ -476,6 +984,7 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
     local text_buf = {}
     local extra_blocks = {}
     local has_page_break = false
+    local rendered_pb = false
 
     for _, ch in ipairs(r_node.children or {}) do
       if type(ch) == "table" then
@@ -485,6 +994,8 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
           end
         elseif ch.tag == "w:tab" then
           text_buf[#text_buf + 1] = "  "
+        elseif ch.tag == "w:lastRenderedPageBreak" then
+          rendered_pb = true
         elseif ch.tag == "w:br" then
           local btype = ch.attrs["w:type"]
           if btype == "page" then
@@ -508,28 +1019,8 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
           if show_revisions then
             text_buf[#text_buf + 1] = string.format("[c%s]", ch.attrs["w:id"])
           end
-        elseif ch.tag == "mc:AlternateContent" or ch.tag == "w:drawing" then
-          local blip = first_descendant(ch, "a:blip")
-          if blip and blip.attrs["r:embed"] then
-            local target = rels[blip.attrs["r:embed"]]
-            if target and not target:match("^https?://") then
-              if not target:match("^word/") then target = "word/" .. target end
-              local alt = target:match("([^/\\]+)$") or target
-              extra_blocks[#extra_blocks + 1] = string.format("![%s](%s)", alt, target)
-              stats.images = stats.images + 1
-            end
-          end
-          local txbx = first_descendant(ch, "w:txbxContent")
-          if txbx then
-            local box_lines = {}
-            for _, bp in ipairs(find_children(txbx, "w:p")) do
-              local btxt = render_para(bp, true)
-              if btxt ~= "" then box_lines[#box_lines + 1] = "> " .. btxt end
-            end
-            if #box_lines > 0 then
-              extra_blocks[#extra_blocks + 1] = table.concat(box_lines, "\n")
-            end
-          end
+        elseif ch.tag == "mc:AlternateContent" or ch.tag == "w:drawing" or ch.tag == "w:pict" or ch.tag == "w:object" then
+          extract_visual_node(ch, extra_blocks)
         end
       end
     end
@@ -557,22 +1048,24 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
         end
       end
     end
-    return txt, extra_blocks, has_page_break
+    return txt, extra_blocks, has_page_break, rendered_pb
   end
 
   render_para = function(p_node, inline_only)
     local inline_parts = {}
     local post_blocks = {}
     local page_break = false
+    local rendered_break = false
 
     local function walk_inline(container)
       for _, ch in ipairs(container.children or {}) do
         if type(ch) == "table" then
           if ch.tag == "w:r" then
-            local t, eb, pb = collect_run(ch, false)
+            local t, eb, pb, rpb = collect_run(ch, false)
             if t ~= "" then inline_parts[#inline_parts + 1] = t end
             for _, b in ipairs(eb) do post_blocks[#post_blocks + 1] = b end
             if pb then page_break = true end
+            if rpb then rendered_break = true end
           elseif ch.tag == "w:ins" then
             stats.revisions = stats.revisions + 1
             local ins_buf = {}
@@ -612,6 +1105,31 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
             elseif label ~= "" then
               inline_parts[#inline_parts + 1] = label
             end
+          elseif ch.tag == "m:oMath" then
+            stats.equations = stats.equations + 1
+            local preview = collect_omml_preview(ch)
+            inline_parts[#inline_parts + 1] = preview ~= ""
+              and string.format("`[Formula: %s]`", preview)
+              or "`[Formula]`"
+          elseif ch.tag == "m:oMathPara" then
+            stats.equations = stats.equations + 1
+            emitted_block_formula_notice = true
+            local preview = collect_omml_preview(ch)
+            post_blocks[#post_blocks + 1] = string.format(
+              "> Formula (Reading Mode approximation — press `Ctrl+Shift+M` for Exact Layout): `%s`",
+              preview ~= "" and preview or "math expression"
+            )
+          elseif ch.tag == "mc:AlternateContent" then
+            local chosen = select_alternate_content(ch, doc_ns)
+            if chosen then
+              if first_descendant(chosen, "w:r") or first_descendant(chosen, "m:oMath") or first_descendant(chosen, "m:oMathPara") then
+                walk_inline(chosen)
+              else
+                extract_visual_node(chosen, post_blocks)
+              end
+            end
+          elseif ch.tag == "w:drawing" or ch.tag == "w:pict" or ch.tag == "w:object" then
+            extract_visual_node(ch, post_blocks)
           elseif ch.tag == "w:smartTag" or ch.tag == "w:sdt" or ch.tag == "w:sdtContent" then
             walk_inline(ch)
           end
@@ -631,8 +1149,15 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
     local sid
     local h_lvl
     local list_prefix
+    local has_page_break_before = false
 
     if pPr then
+      local pbb = find_child(pPr, "w:pageBreakBefore")
+      if pbb then
+        local val = pbb.attrs["w:val"]
+        has_page_break_before = (val ~= "0" and val ~= "false")
+      end
+
       local ps = find_child(pPr, "w:pStyle")
       sid = ps and ps.attrs["w:val"]
 
@@ -664,14 +1189,31 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
       end
     end
 
+    if has_page_break_before then
+      page_hint = page_hint + 1
+      last_break_explicit = true
+    elseif rendered_break and not last_break_explicit then
+      page_hint = page_hint + 1
+      last_break_explicit = false
+    end
+    if raw ~= "" and not has_page_break_before then
+      last_break_explicit = false
+    end
+
     if raw ~= "" then
       if h_lvl then
         ordered_counters = {}
         local clean_title = raw:gsub("%*%*", ""):gsub("%*", ""):gsub("\n", " ")
         local lvl = math.min(h_lvl, 6)
+        local md_line = #lines + 1
         lines[#lines + 1] = string.rep("#", lvl) .. " " .. clean_title
         lines[#lines + 1] = ""
-        outline[#outline + 1] = { level = lvl, title = clean_title }
+        outline[#outline + 1] = {
+          level = lvl,
+          title = clean_title,
+          page_hint = page_hint,
+          md_line = md_line,
+        }
       elseif sid and code_styles[sid] then
         ordered_counters = {}
         lines[#lines + 1] = "```\n" .. raw .. "\n```"
@@ -692,6 +1234,8 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
     end
 
     if page_break then
+      page_hint = page_hint + 1
+      last_break_explicit = true
       lines[#lines + 1] = "---"
       lines[#lines + 1] = ""
     end
@@ -748,14 +1292,48 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
     lines[#lines + 1] = ""
   end
 
-  for _, child in ipairs(body.children or {}) do
-    if type(child) == "table" then
-      if child.tag == "w:p" then
-        render_para(child, false)
-      elseif child.tag == "w:tbl" then
-        render_table(child)
+  local function render_body_node(child)
+    if type(child) ~= "table" then return end
+    if child.tag == "w:p" then
+      render_para(child, false)
+    elseif child.tag == "w:tbl" then
+      render_table(child)
+    elseif child.tag == "mc:AlternateContent" then
+      local chosen = select_alternate_content(child, doc_ns)
+      if chosen then
+        for _, sub in ipairs(chosen.children or {}) do
+          render_body_node(sub)
+        end
       end
+    elseif child.tag == "w:sdt" then
+      local content = find_child(child, "w:sdtContent")
+      if content then
+        for _, sub in ipairs(content.children or {}) do
+          render_body_node(sub)
+        end
+      end
+    elseif child.tag == "m:oMathPara" or child.tag == "m:oMath" then
+      stats.equations = stats.equations + 1
+      emitted_block_formula_notice = true
+      local preview = collect_omml_preview(child)
+      lines[#lines + 1] = string.format(
+        "> Formula (Reading Mode approximation — press `Ctrl+Shift+M` for Exact Layout): `%s`",
+        preview ~= "" and preview or "math expression"
+      )
+      lines[#lines + 1] = ""
     end
+  end
+
+  for _, child in ipairs(body.children or {}) do
+    render_body_node(child)
+  end
+
+  if stats.equations > 0 and not emitted_block_formula_notice then
+    lines[#lines + 1] = string.format(
+      "> Note: This document contains %d formula(s) approximated in Reading Mode. Switch to **Exact Layout** (`Ctrl+Shift+M`) for native typography.",
+      stats.equations
+    )
+    lines[#lines + 1] = ""
   end
 
   if show_revisions and (#comments > 0 or #footnotes > 0) then

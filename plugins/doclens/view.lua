@@ -15,6 +15,8 @@ local DocLensView = View:extend()
 
 DocLensView.context = "session"
 
+local view_seq = 0
+
 local SUPPORTED_WORD = {
   docx = true,
   doc = true,
@@ -56,9 +58,7 @@ function DocLensView.is_supported(path, include_pdf)
 end
 
 local function file_signature(path)
-  local info = path and system.get_file_info(path)
-  if not info or info.type ~= "file" then return nil end
-  return string.format("%s:%s", tostring(info.modified or 0), tostring(info.size or 0))
+  return exact_backend.file_fingerprint(path)
 end
 
 local function draw_rounded_pill(x, y, w, h, r, fill, border)
@@ -116,6 +116,8 @@ function DocLensView:new(path, opts)
   opts = opts or {}
 
   self.scrollable = true
+  view_seq = view_seq + 1
+  self.view_id = view_seq
   self.path = common.normalize_path(path)
   local _, ext = DocLensView.is_supported(self.path, true)
   self.ext = ext or "docx"
@@ -126,6 +128,7 @@ function DocLensView:new(path, opts)
   self.on_mode_changed = opts.on_mode_changed
 
   self.signature = file_signature(self.path)
+  self.stat_signature = exact_backend.quick_stat_sig(self.path)
   self.last_watch_check = system.get_time()
 
   self.loading = false
@@ -154,25 +157,111 @@ function DocLensView:new(path, opts)
   -- Exact layout mode state
   self.exact_pages = {}
   self.exact_pages_map = {}
+  self.exact_anchors = {}
   self.exact_pdf_path = self.is_pdf and self.path or nil
   self.exact_backend_used = nil
   self.exact_cache_hit = false
   self.exact_ready = false
-  self.zoom_mode = "fit" -- "fit" | "fixed"
-  self.zoom_scale = 1.0
+  self.zoom_mode = opts.zoom_mode or "fit" -- "fit" | "fixed"
+  self.zoom_scale = tonumber(opts.zoom_scale) or 1.0
   self.exact_content_w = 0
   self.exact_content_h = 0
   self.current_page = 1
   self.pending_scroll_ratio = nil
+  self.pending_scroll_sync = nil
+  if self.mode == "exact" and opts.scroll_y then
+    self.scroll.y, self.scroll.to.y = opts.scroll_y, opts.scroll_y
+  end
+  -- Active task handles & canvas memory tracking
+  self.active_doc_handle = nil
+  self.active_export_handle = nil
+  self.active_render_handle = nil
+  self.active_prefetch_handle = nil
+  self.active_hd_handle = nil
   self.hd_rerender_due = nil
   self.hd_rerender_inflight = false
   self.hd_rerender_gen = 0
+  self.viewport_render_due = nil
+  self.viewport_render_gen = 0
+  self.viewport_inflight = false
+  self.viewport_requested_set = nil
+  self.prefetch_inflight = false
+  self.lru_clock = 0
+  self.canvas_budget_override_bytes = nil
+  self.canvas_resident_bytes = 0
+  self.canvas_evictions = 0
+  self.evicted_bytes_since_gc = 0
+  self._last_vp_scroll_y = 0
+  self._last_vp_scroll_to_y = 0
 
   -- Toolbar interaction state
   self.toolbar_buttons = {}
   self.hovered_btn_id = nil
 
   self:load_current_mode(false)
+end
+
+function DocLensView:cancel_active_tasks()
+  for _, field in ipairs({
+    "active_doc_handle",
+    "active_export_handle",
+    "active_render_handle",
+    "active_prefetch_handle",
+    "active_hd_handle",
+  }) do
+    local h = self[field]
+    self[field] = nil
+    if h and h.cancel then
+      pcall(h.cancel, h)
+    end
+  end
+end
+
+function DocLensView:release_all_canvases()
+  local had_bytes = self.canvas_resident_bytes or 0
+  for _, p in ipairs(self.exact_pages or {}) do
+    p.scaled_image = nil
+    p.scaled_src = nil
+    p.scaled_w = 0
+    p.scaled_h = 0
+    p.hd_image = nil
+    p.hd_w = 0
+    p.hd_h = 0
+    p.image = nil
+    p.img_w = 0
+    p.img_h = 0
+  end
+  self.canvas_resident_bytes = 0
+  self.evicted_bytes_since_gc = 0
+  if self.md_view and self.md_view.image_cache then
+    self.md_view.image_cache = {}
+  end
+  if had_bytes >= 16 * 1024 * 1024 then
+    collectgarbage("collect")
+  else
+    collectgarbage("step", 200)
+  end
+end
+
+function DocLensView:dispose()
+  self.load_generation = (self.load_generation or 0) + 1
+  self.viewport_render_gen = (self.viewport_render_gen or 0) + 1
+  self.hd_rerender_gen = (self.hd_rerender_gen or 0) + 1
+  self.viewport_render_due = nil
+  self.viewport_inflight = false
+  self.prefetch_inflight = false
+  self.viewport_requested_set = nil
+  self.hd_rerender_due = nil
+  self.hd_rerender_inflight = false
+  self.loading = false
+  self.bg_rendering = false
+  self:cancel_active_tasks()
+  self:release_all_canvases()
+end
+
+function DocLensView:try_close(do_close)
+  self:dispose()
+  DocLensView.super.try_close(self, do_close)
 end
 
 function DocLensView:toolbar_height()
@@ -205,20 +294,77 @@ function DocLensView.from_state(state)
   if type(state) ~= "table" or not state.path then return nil end
   local info = system.get_file_info(state.path)
   if not info or info.type ~= "file" then return nil end
-  local view = DocLensView(state.path, {
+  return DocLensView(state.path, {
     mode = state.mode,
     show_revisions = state.show_revisions,
+    zoom_mode = state.zoom_mode or "fit",
+    zoom_scale = tonumber(state.zoom_scale) or 1.0,
+    scroll_y = state.scroll_y,
   })
-  view.zoom_mode = state.zoom_mode or "fit"
-  view.zoom_scale = tonumber(state.zoom_scale) or 1.0
-  if state.mode == "exact" and state.scroll_y then
-    view.scroll.y, view.scroll.to.y = state.scroll_y, state.scroll_y
-  end
-  return view
 end
 
 function DocLensView:get_config()
   return config.plugins.doclens or {}
+end
+
+local function normalize_anchor_text(s)
+  if type(s) ~= "string" then return "" end
+  return s:gsub("[%`%*%_]+", "")
+    :gsub("%s+", " ")
+    :gsub("^%s+", "")
+    :gsub("%s+$", "")
+    :gsub("%u", string.lower)
+end
+
+local function anchor_text_matches(na, nb)
+  if na == "" or nb == "" then return false end
+  if na == nb then return true end
+  local min_len = math.min(#na, #nb)
+  if min_len >= 12 and na:sub(1, min_len) == nb:sub(1, min_len) then
+    return true
+  end
+  if min_len >= 12 and (na:find(nb, 1, true) or nb:find(na, 1, true)) then
+    return true
+  end
+  return false
+end
+
+local function interpolate_scroll_pairs(pairs, src_val, src_key, dst_key)
+  local n = #pairs
+  if n < 2 then return nil end
+  if src_val <= pairs[1][src_key] then
+    return pairs[1][dst_key]
+  end
+  if src_val >= pairs[n][src_key] then
+    return pairs[n][dst_key]
+  end
+  for i = 1, n - 1 do
+    local a = pairs[i]
+    local b = pairs[i + 1]
+    if src_val >= a[src_key] and src_val <= b[src_key] then
+      local span = b[src_key] - a[src_key]
+      local t = (span > 1e-6) and ((src_val - a[src_key]) / span) or 0
+      return a[dst_key] + t * (b[dst_key] - a[dst_key])
+    end
+  end
+  return pairs[n][dst_key]
+end
+
+function DocLensView:update_current_page()
+  local pages = self.exact_pages
+  if not pages or #pages == 0 then return end
+  local _, _, _, bh = self:get_content_bounds()
+  local view_h = (bh and bh > 0) and bh or 700
+  local view_mid = (self.scroll and self.scroll.y or 0) + view_h * 0.35
+  local cur = 1
+  for i, p in ipairs(pages) do
+    if view_mid >= (p.y_offset or 0) then
+      cur = i
+    else
+      break
+    end
+  end
+  self.current_page = cur
 end
 
 function DocLensView:get_scroll_ratio()
@@ -234,19 +380,288 @@ function DocLensView:get_scroll_ratio()
 end
 
 function DocLensView:apply_scroll_ratio(ratio)
-  if not ratio or ratio <= 0 then return end
+  if not ratio or ratio < 0 then return end
   if self.mode == "reading" and self.md_view and self.md_view:is_ready() then
     local max_y = math.max(0, self.md_view:get_scrollable_size() - self.md_view.size.y)
     local target = ratio * max_y
     self.md_view.scroll.y = target
     self.md_view.scroll.to.y = target
     self.pending_scroll_ratio = nil
+    self.pending_scroll_sync = nil
   elseif self.mode == "exact" and self.exact_ready then
     local th = self:toolbar_height()
     local max_y = math.max(0, self:get_scrollable_size() - math.max(1, self.size.y - th))
     local target = ratio * max_y
     self.scroll.y = target
     self.scroll.to.y = target
+    self:update_current_page()
+    self.pending_scroll_ratio = nil
+    self.pending_scroll_sync = nil
+  end
+end
+
+function DocLensView:get_reading_heading_positions()
+  local mv = self.md_view
+  if not mv or not mv:is_ready() or type(mv.blocks) ~= "table" then
+    return {}, 1
+  end
+  self:sync_md_geometry()
+  local total_h = mv:get_scrollable_size()
+  local md_max_y = math.max(1, total_h - (mv.size and mv.size.y or 0))
+  local headings = {}
+
+  if mv.layout and mv.layout.virtualized and mv.virtual_metrics then
+    local m = mv.virtual_metrics
+    local est = m.estimate or 48
+    local offset_y = 0
+    for idx, block in ipairs(mv.blocks) do
+      local step = (m.steps and m.steps[idx]) or est
+      if block.type == "heading" then
+        local txt = block.text or ""
+        local norm = normalize_anchor_text(txt)
+        if norm ~= "" then
+          headings[#headings + 1] = {
+            level = block.level or 1,
+            text = txt,
+            norm = norm,
+            y = offset_y,
+          }
+        end
+      end
+      offset_y = offset_y + step
+    end
+  else
+    local block_headings = {}
+    for _, block in ipairs(mv.blocks) do
+      if block.type == "heading" then
+        local txt = block.text or ""
+        local norm = normalize_anchor_text(txt)
+        if norm ~= "" then
+          block_headings[#block_headings + 1] = {
+            level = block.level or 1,
+            text = txt,
+            norm = norm,
+          }
+        end
+      end
+    end
+    local h_idx = 1
+    local cmds = (mv.layout and mv.layout.commands) or {}
+    for _, cmd in ipairs(cmds) do
+      if h_idx > #block_headings then break end
+      if cmd.type == "text" and cmd.fragments then
+        local parts = {}
+        for _, frag in ipairs(cmd.fragments) do
+          if frag.text and frag.text ~= "" then
+            parts[#parts + 1] = frag.text
+          end
+        end
+        local line_norm = normalize_anchor_text(table.concat(parts))
+        if line_norm ~= "" then
+          for look = h_idx, math.min(#block_headings, h_idx + 2) do
+            local target = block_headings[look]
+            local matched = (line_norm == target.norm)
+              or (#line_norm >= 6 and target.norm:sub(1, #line_norm) == line_norm)
+            if matched then
+              headings[#headings + 1] = {
+                level = target.level,
+                text = target.text,
+                norm = target.norm,
+                y = cmd.y or 0,
+              }
+              h_idx = look + 1
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return headings, md_max_y
+end
+
+function DocLensView:build_scroll_anchor_pairs(reading_headings_override, reading_max_override)
+  local reading_headings, reading_max_y
+  if reading_headings_override and #reading_headings_override > 0 then
+    reading_headings = reading_headings_override
+    reading_max_y = math.max(1, reading_max_override or 1)
+  else
+    reading_headings, reading_max_y = self:get_reading_heading_positions()
+  end
+
+  local th = self:toolbar_height()
+  local exact_max_y = math.max(1, (self.exact_content_h or 0) - math.max(1, self.size.y - th))
+  local matched = {}
+
+  if #reading_headings > 0 and #self.exact_pages > 0 then
+    if type(self.exact_anchors) == "table" and #self.exact_anchors > 0 then
+      local ei = 1
+      for _, rh in ipairs(reading_headings) do
+        if ei > #self.exact_anchors then break end
+        local limit = math.min(#self.exact_anchors, ei + 7)
+        for j = ei, limit do
+          local ea = self.exact_anchors[j]
+          if anchor_text_matches(rh.norm, normalize_anchor_text(ea.text)) then
+            local p = self.exact_pages_map[tonumber(ea.page) or 0]
+            if p then
+              local ey = (p.y_offset or 0) + common.clamp(tonumber(ea.y_ratio) or 0, 0, 1) * (p.target_h or p.orig_h or 0)
+              matched[#matched + 1] = { reading_y = rh.y, exact_y = ey }
+            end
+            ei = j + 1
+            break
+          end
+        end
+      end
+    end
+
+    if #matched == 0 and type(self.outline) == "table" and #self.outline > 0 then
+      local max_hint = 1
+      for _, o in ipairs(self.outline) do
+        if (o.page_hint or 1) > max_hint then
+          max_hint = o.page_hint
+        end
+      end
+      if max_hint > 1 then
+        local oi = 1
+        local total_pages = #self.exact_pages
+        for _, rh in ipairs(reading_headings) do
+          if oi > #self.outline then break end
+          local limit = math.min(#self.outline, oi + 7)
+          for j = oi, limit do
+            local o = self.outline[j]
+            if anchor_text_matches(rh.norm, normalize_anchor_text(o.title)) then
+              local hint = o.page_hint or 1
+              local pg
+              if math.abs(total_pages - max_hint) <= 2 then
+                pg = common.clamp(hint, 1, total_pages)
+              else
+                pg = common.clamp(1 + math.floor(((hint - 1) / math.max(1, max_hint - 1)) * (total_pages - 1) + 0.5), 1, total_pages)
+              end
+              local p = self.exact_pages_map[pg]
+              if p then
+                matched[#matched + 1] = { reading_y = rh.y, exact_y = (p.y_offset or 0) }
+              end
+              oi = j + 1
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local pairs = { { reading_y = 0, exact_y = 0 } }
+  for _, m in ipairs(matched) do
+    local ry = common.clamp(m.reading_y, 0, reading_max_y)
+    local ey = common.clamp(m.exact_y, 0, exact_max_y)
+    local last = pairs[#pairs]
+    if ry > last.reading_y and ey > last.exact_y and ry < reading_max_y and ey < exact_max_y then
+      pairs[#pairs + 1] = { reading_y = ry, exact_y = ey }
+    end
+  end
+  local last = pairs[#pairs]
+  if reading_max_y > last.reading_y or exact_max_y > last.exact_y then
+    pairs[#pairs + 1] = {
+      reading_y = math.max(reading_max_y, last.reading_y),
+      exact_y = math.max(exact_max_y, last.exact_y),
+    }
+  end
+  return pairs, reading_max_y, exact_max_y
+end
+
+function DocLensView:capture_scroll_sync()
+  local ratio = self:get_scroll_ratio()
+  local state = {
+    from = self.mode,
+    ratio = ratio,
+  }
+  if self.mode == "reading" and self.md_view then
+    local sy = self.md_view.scroll and (self.md_view.scroll.to.y or self.md_view.scroll.y) or 0
+    local sx = self.md_view.scroll and (self.md_view.scroll.to.x or self.md_view.scroll.x) or 0
+    state.reading_y = sy
+    state.reading_x = sx
+    if self.md_view:is_ready() then
+      local headings, r_max = self:get_reading_heading_positions()
+      state.reading_headings = headings
+      state.reading_max_y = r_max
+    end
+  elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
+    local sy = self.scroll and (self.scroll.to.y or self.scroll.y) or 0
+    local sx = self.scroll and (self.scroll.to.x or self.scroll.x) or 0
+    state.exact_y = sy
+    state.exact_x = sx
+    local p = self.exact_pages[common.clamp(self.current_page or 1, 1, #self.exact_pages)]
+    if p then
+      state.exact_page = p.index
+      state.exact_page_ratio = common.clamp((sy - (p.y_offset or 0)) / math.max(1, p.target_h or p.orig_h or 1), -0.1, 1.0)
+    end
+  end
+  return state
+end
+
+function DocLensView:apply_scroll_sync(sync_state)
+  if type(sync_state) ~= "table" then return end
+  if self.mode == "reading" then
+    if not (self.md_view and self.md_view:is_ready()) then return end
+    self:sync_md_geometry()
+    local target = nil
+    local _, reading_max_y = self:get_reading_heading_positions()
+    if sync_state.from == "reading" and sync_state.reading_y ~= nil then
+      target = sync_state.reading_y
+      if sync_state.reading_x ~= nil then
+        local mv = self.md_view
+        local max_x = math.max(0, (mv:get_h_scrollable_size() or 0) - (mv.size and mv.size.x or 0))
+        local tx = common.clamp(sync_state.reading_x, 0, max_x)
+        mv.scroll.x = tx
+        mv.scroll.to.x = tx
+      end
+    elseif sync_state.from == "exact" and self.exact_ready and #self.exact_pages > 0 then
+      local src_exact_y = sync_state.exact_y or 0
+      if sync_state.exact_page and self.exact_pages_map[sync_state.exact_page] then
+        local p = self.exact_pages_map[sync_state.exact_page]
+        src_exact_y = (p.y_offset or 0) + (sync_state.exact_page_ratio or 0) * (p.target_h or p.orig_h or 1)
+      end
+      local pairs = self:build_scroll_anchor_pairs(nil, nil)
+      if #pairs >= 3 then
+        target = interpolate_scroll_pairs(pairs, src_exact_y, "exact_y", "reading_y")
+      end
+    end
+    if target == nil then
+      target = (sync_state.ratio or 0) * reading_max_y
+    end
+    target = common.clamp(target, 0, reading_max_y)
+    self.md_view.scroll.y = target
+    self.md_view.scroll.to.y = target
+    self.pending_scroll_sync = nil
+    self.pending_scroll_ratio = nil
+  elseif self.mode == "exact" then
+    if not (self.exact_ready and #self.exact_pages > 0) then return end
+    local th = self:toolbar_height()
+    local exact_max_y = math.max(0, (self.exact_content_h or 0) - math.max(1, self.size.y - th))
+    local target = nil
+    if sync_state.from == "exact" and sync_state.exact_y ~= nil then
+      target = sync_state.exact_y
+      if sync_state.exact_x ~= nil then
+        local max_x = math.max(0, (self.exact_content_w or 0) - (self.size and self.size.x or 0))
+        local tx = common.clamp(sync_state.exact_x, 0, max_x)
+        self.scroll.x = tx
+        self.scroll.to.x = tx
+      end
+    elseif sync_state.from == "reading" and sync_state.reading_y ~= nil then
+      local pairs = self:build_scroll_anchor_pairs(sync_state.reading_headings, sync_state.reading_max_y)
+      if #pairs >= 3 then
+        target = interpolate_scroll_pairs(pairs, sync_state.reading_y, "reading_y", "exact_y")
+      end
+    end
+    if target == nil then
+      target = (sync_state.ratio or 0) * exact_max_y
+    end
+    target = common.clamp(target, 0, exact_max_y)
+    self.scroll.y = target
+    self.scroll.to.y = target
+    self:update_current_page()
+    self.pending_scroll_sync = nil
     self.pending_scroll_ratio = nil
   end
 end
@@ -261,7 +676,8 @@ function DocLensView:sync_md_geometry()
 end
 
 function DocLensView:attach_markdown(md_text, unzip_dir)
-  local prev_scroll_y = self.md_view and self.md_view.scroll.to.y or 0
+  local prev_scroll_y = self.md_view and (self.md_view.scroll.to.y or self.md_view.scroll.y) or 0
+  local prev_scroll_x = self.md_view and (self.md_view.scroll.to.x or self.md_view.scroll.x) or 0
   local mv = MarkdownView({ text = md_text, title = self:get_name() })
   local norm_unzip = common.normalize_path(unzip_dir)
 
@@ -284,9 +700,20 @@ function DocLensView:attach_markdown(md_text, unzip_dir)
 
   self.md_view = mv
   self:sync_md_geometry()
-  if prev_scroll_y > 0 and not self.pending_scroll_ratio then
-    mv.scroll.y = prev_scroll_y
-    mv.scroll.to.y = prev_scroll_y
+  if prev_scroll_y > 0 and not self.pending_scroll_sync and not self.pending_scroll_ratio then
+    if mv:is_ready() then
+      mv.scroll.y = prev_scroll_y
+      mv.scroll.to.y = prev_scroll_y
+      mv.scroll.x = prev_scroll_x
+      mv.scroll.to.x = prev_scroll_x
+    else
+      self.pending_scroll_sync = {
+        from = "reading",
+        reading_y = prev_scroll_y,
+        reading_x = prev_scroll_x,
+        ratio = 0,
+      }
+    end
   end
 end
 
@@ -311,10 +738,14 @@ function DocLensView:parse_and_mount_docx(docx_path, force_unzip)
     if not ok_u then
       return false, uerr
     end
-    local fh = io.open(sig_file, "wb")
+    local tmp_sig = sig_file .. ".tmp"
+    local fh = io.open(tmp_sig, "wb")
     if fh then
       fh:write(self.signature or "")
+      fh:flush()
       fh:close()
+      pcall(os.remove, sig_file)
+      pcall(os.rename, tmp_sig, sig_file)
     end
   end
 
@@ -334,6 +765,7 @@ function DocLensView:parse_and_mount_docx(docx_path, force_unzip)
 end
 
 function DocLensView:load_reading_mode(force)
+  self:cancel_active_tasks()
   local gen = self.load_generation + 1
   self.load_generation = gen
   self.error_message = nil
@@ -364,13 +796,17 @@ function DocLensView:load_reading_mode(force)
       self.progress_stage = "exporting_pdf"
       core.redraw = true
       local done, conv_path, conv_err = false, nil, nil
-      exact_backend.convert_doc_to_docx(self.path, {
+      local dh = exact_backend.convert_doc_to_docx(self.path, {
         backend = cfg.exact_backend or "auto",
         force = force,
       }, function(out_docx, err)
+        self.active_doc_handle = nil
         conv_path, conv_err = out_docx, err
         done = true
       end)
+      if not done and self.load_generation == gen then
+        self.active_doc_handle = dh
+      end
       while not done do
         coroutine.yield(0.03)
         if self.load_generation ~= gen then return end
@@ -391,57 +827,262 @@ function DocLensView:load_reading_mode(force)
     self.progress_pct = 100
     if not ok then
       self.error_message = err or tr("Failed to parse document.")
-    elseif self.pending_scroll_ratio then
-      core.add_thread(function()
-        for _ = 1, 20 do
-          if self.md_view and self.md_view:is_ready() then break end
-          coroutine.yield(0.02)
+    elseif self.pending_scroll_sync or self.pending_scroll_ratio then
+      if self.md_view and self.md_view:is_ready() then
+        if self.pending_scroll_sync then
+          self:apply_scroll_sync(self.pending_scroll_sync)
+        elseif self.pending_scroll_ratio then
+          self:apply_scroll_ratio(self.pending_scroll_ratio)
         end
-        self:apply_scroll_ratio(self.pending_scroll_ratio)
-        core.redraw = true
-      end)
+      else
+        core.add_thread(function()
+          for _ = 1, 100 do
+            if self.load_generation ~= gen then return end
+            if self.md_view and self.md_view:is_ready() then break end
+            coroutine.yield(0.02)
+          end
+          if self.load_generation ~= gen then return end
+          if self.pending_scroll_sync then
+            self:apply_scroll_sync(self.pending_scroll_sync)
+          elseif self.pending_scroll_ratio then
+            self:apply_scroll_ratio(self.pending_scroll_ratio)
+          end
+          core.redraw = true
+        end)
+      end
     end
     core.redraw = true
   end)
 end
 
-function DocLensView:upsert_exact_page(page_num, page_path)
-  if not page_num or not page_path then return false end
-  if self.exact_pages_map[page_num] then return true end
-  local img, lerr = canvas.load_image(page_path)
+--------------------------------------------------------------------------------
+-- V2 Byte-Budget Page Canvas LRU & Viewport-First Page Scheduler
+--------------------------------------------------------------------------------
+function DocLensView:get_canvas_budget_bytes()
+  if type(self.canvas_budget_override_bytes) == "number" and self.canvas_budget_override_bytes > 0 then
+    return self.canvas_budget_override_bytes
+  end
+  local mb = tonumber(self:get_config().canvas_memory_budget_mb) or 128
+  return math.max(16, mb) * 1024 * 1024
+end
+
+function DocLensView.page_canvas_bytes(p)
+  local total = 0
+  if p.image then
+    total = total + (p.img_w or p.orig_w or 0) * (p.img_h or p.orig_h or 0) * 4
+  end
+  if p.hd_image then
+    total = total + (p.hd_w or 0) * (p.hd_h or 0) * 4
+  end
+  if p.scaled_image and p.scaled_image ~= p.image and p.scaled_image ~= p.hd_image then
+    total = total + (p.scaled_w or 0) * (p.scaled_h or 0) * 4
+  end
+  return total
+end
+
+function DocLensView:touch_page_lru(p)
+  if not p then return end
+  self.lru_clock = (self.lru_clock or 0) + 1
+  p.last_used = self.lru_clock
+end
+
+function DocLensView:get_canvas_memory_stats()
+  local total = 0
+  local resident = 0
+  for _, p in ipairs(self.exact_pages or {}) do
+    local b = DocLensView.page_canvas_bytes(p)
+    if b > 0 then
+      total = total + b
+      resident = resident + 1
+    end
+  end
+  self.canvas_resident_bytes = total
+  return {
+    resident_bytes = total,
+    budget_bytes = self:get_canvas_budget_bytes(),
+    resident_pages = resident,
+    evictions = self.canvas_evictions or 0,
+  }
+end
+
+function DocLensView:enforce_canvas_lru(pinned_set)
+  local budget = self:get_canvas_budget_bytes()
+  local total = 0
+  local candidates = {}
+  for _, p in ipairs(self.exact_pages or {}) do
+    local b = DocLensView.page_canvas_bytes(p)
+    total = total + b
+    if b > 0 and not (pinned_set and pinned_set[p.index]) then
+      candidates[#candidates + 1] = p
+    end
+  end
+
+  if total <= budget or #candidates == 0 then
+    self.canvas_resident_bytes = total
+    return
+  end
+
+  table.sort(candidates, function(a, b)
+    return (a.last_used or 0) < (b.last_used or 0)
+  end)
+
+  local freed = 0
+  for _, p in ipairs(candidates) do
+    if total <= budget then break end
+    local b = DocLensView.page_canvas_bytes(p)
+    if b > 0 then
+      p.scaled_image = nil
+      p.scaled_src = nil
+      p.scaled_w = 0
+      p.scaled_h = 0
+      p.hd_image = nil
+      p.hd_w = 0
+      p.hd_h = 0
+      p.image = nil
+      p.img_w = 0
+      p.img_h = 0
+      total = total - b
+      freed = freed + b
+      self.canvas_evictions = (self.canvas_evictions or 0) + 1
+    end
+  end
+
+  self.canvas_resident_bytes = total
+  if freed > 0 then
+    self.evicted_bytes_since_gc = (self.evicted_bytes_since_gc or 0) + freed
+    if self.evicted_bytes_since_gc >= 32 * 1024 * 1024 then
+      self.evicted_bytes_since_gc = 0
+      collectgarbage("collect")
+    end
+  end
+end
+
+function DocLensView:get_visible_page_indices()
+  local pages = self.exact_pages or {}
+  if #pages == 0 then return {}, 1, 0 end
+  local _, _, _, bh = self:get_content_bounds()
+  local view_h = (bh and bh > 0) and bh or 700
+  local sy = self.scroll and self.scroll.y or 0
+  local margin = 80 * SCALE
+  local top_bound = sy - margin
+  local bot_bound = sy + view_h + margin
+
+  local vis = {}
+  local vstart, vend
+  for _, p in ipairs(pages) do
+    local p_top = p.y_offset or 0
+    local p_bot = p_top + (p.target_h or p.orig_h or 0)
+    if p_bot >= top_bound and p_top <= bot_bound then
+      vis[#vis + 1] = p.index
+      if not vstart or p.index < vstart then vstart = p.index end
+      if not vend or p.index > vend then vend = p.index end
+    end
+  end
+  if #vis == 0 then
+    local fallback = common.clamp(self.current_page or 1, 1, #pages)
+    return { fallback }, fallback, fallback
+  end
+  return vis, vstart, vend
+end
+
+function DocLensView:init_exact_placeholders(meta, render_scale)
+  local pages = {}
+  local pmap = {}
+  local sizes = meta.page_sizes or {}
+  local count = math.max(#sizes, meta.page_count or 0)
+  for i = 1, count do
+    local ps = sizes[i] or { w = 612, h = 792 }
+    local pw = math.max(100, tonumber(ps.w) or 612)
+    local ph = math.max(100, tonumber(ps.h) or 792)
+    local ow = math.max(120, common.round(pw * render_scale))
+    local oh = math.max(120, common.round(ph * render_scale))
+    local rec = {
+      index = i,
+      pdf_w = pw,
+      pdf_h = ph,
+      orig_w = ow,
+      orig_h = oh,
+      target_w = ow,
+      target_h = oh,
+      y_offset = 0,
+      png_path = nil,
+      image = nil,
+      img_w = 0,
+      img_h = 0,
+      hd_path = nil,
+      hd_image = nil,
+      hd_w = 0,
+      hd_h = 0,
+      scaled_image = nil,
+      scaled_w = 0,
+      scaled_h = 0,
+      scaled_src = nil,
+      last_used = 0,
+    }
+    pages[i] = rec
+    pmap[i] = rec
+  end
+  self.exact_pages = pages
+  self.exact_pages_map = pmap
+  self.exact_anchors = (type(meta.anchors) == "table") and meta.anchors or {}
+  self.canvas_resident_bytes = 0
+  self:layout_exact_pages()
+end
+
+function DocLensView:attach_page_image(page_num, png_path, is_hd)
+  local p = self.exact_pages_map[page_num]
+  if not p or not png_path then return false end
+  if is_hd then
+    p.hd_path = png_path
+  else
+    p.png_path = png_path
+  end
+
+  local vis, vstart, vend = self:get_visible_page_indices()
+  local near_min = math.max(1, (vstart or 1) - 2)
+  local near_max = math.min(#self.exact_pages, (vend or 1) + 2)
+  if page_num < near_min or page_num > near_max then
+    return true
+  end
+
+  local img, lerr = canvas.load_image(png_path)
   if not img then
-    core.warn("DocLens: failed to load page image %s: %s", tostring(page_path), tostring(lerr))
+    core.warn("DocLens: failed to load page image %s: %s", tostring(png_path), tostring(lerr))
     return false
   end
   local iw, ih = img:get_size()
-  local rec = {
-    index = page_num,
-    path = page_path,
-    image = img,
-    orig_w = iw,
-    orig_h = ih,
-    target_w = iw,
-    target_h = ih,
-    scaled_image = nil,
-    scaled_w = 0,
-    scaled_h = 0,
-    y_offset = 0,
-  }
-  self.exact_pages_map[page_num] = rec
-  local ordered = {}
-  for _, p in pairs(self.exact_pages_map) do
-    ordered[#ordered + 1] = p
+  self:touch_page_lru(p)
+  if is_hd then
+    p.hd_image = img
+    p.hd_w = iw
+    p.hd_h = ih
+    p.scaled_image = nil
+  else
+    p.image = img
+    p.img_w = iw
+    p.img_h = ih
+    if p.scaled_src ~= p.hd_image then
+      p.scaled_image = nil
+    end
   end
-  table.sort(ordered, function(a, b) return a.index < b.index end)
-  self.exact_pages = ordered
+
+  local pinned = {}
+  for _, idx in ipairs(vis) do
+    pinned[idx] = true
+  end
+  self:enforce_canvas_lru(pinned)
   return true
 end
 
 function DocLensView:describe_progress_stage(stage)
-  if stage == "starting" then
+  if stage == "queued" then
+    return tr("Waiting in Office export queue...")
+  elseif stage == "starting" then
     return tr("Launching Office engine...")
   elseif stage == "exporting_pdf" then
     return tr("Waiting for Office to export original PDF (first launch ~3-5s)...")
+  elseif stage == "inspecting_pdf" then
+    return tr("Inspecting PDF page layout...")
   elseif stage == "pdf_ready" or stage == "rendering_pages" then
     if (self.progress_total or 0) > 0 then
       return string.format("%s %d / %d", tr("Rendering page"), math.max(1, self.progress_page or 0), self.progress_total)
@@ -451,7 +1092,215 @@ function DocLensView:describe_progress_stage(stage)
   return self.is_pdf and tr("Rendering PDF pages...") or tr("Rendering Exact Layout via Office/PDF...")
 end
 
+function DocLensView:schedule_viewport_render(immediate)
+  if self.mode ~= "exact" or not self.exact_ready or not self.exact_pdf_path then
+    return
+  end
+  if immediate then
+    self.viewport_render_due = 0
+    self:dispatch_viewport_render()
+  else
+    self.viewport_render_due = system.get_time() + 0.04
+  end
+end
+
+function DocLensView:schedule_neighbor_prefetch(vis_start, vis_end, lgen)
+  if self.mode ~= "exact" or not self.exact_ready or not self.exact_pdf_path then return end
+  if self.viewport_inflight or self.prefetch_inflight or self.hd_rerender_inflight then return end
+  if #self.exact_pages == 0 then return end
+
+  local candidates = {
+    (vis_end or 1) + 1,
+    (vis_end or 1) + 2,
+    (vis_start or 1) - 1,
+  }
+  local to_prefetch = {}
+  for _, idx in ipairs(candidates) do
+    if idx >= 1 and idx <= #self.exact_pages then
+      local p = self.exact_pages_map[idx]
+      if p and not p.image and not p.png_path then
+        to_prefetch[#to_prefetch + 1] = idx
+        if #to_prefetch >= 2 then break end
+      end
+    end
+  end
+  if #to_prefetch == 0 then return end
+
+  local cfg = self:get_config()
+  local render_scale = tonumber(cfg.render_scale) or 1.5
+  local pgen = self.viewport_render_gen
+  local completed_sync = false
+  self.prefetch_inflight = true
+
+  local h = exact_backend.render_pages(self.exact_pdf_path, self.path, {
+    pages = to_prefetch,
+    scale = render_scale,
+    include_markup = self.show_revisions == true,
+    signature = self.signature,
+    priority = "low",
+    coalesce_key = tostring(self.view_id) .. ":prefetch",
+    on_page = function(ev)
+      if self.load_generation ~= lgen then return end
+      self:attach_page_image(ev.page, ev.path, false)
+    end,
+  }, function(res)
+    completed_sync = true
+    if self.load_generation ~= lgen then return end
+    self.active_prefetch_handle = nil
+    self.prefetch_inflight = false
+    if res and res.ok and self.viewport_render_gen == pgen then
+      for _, item in ipairs(res.pages or {}) do
+        if self.exact_pages_map[item.page] and not self.exact_pages_map[item.page].png_path then
+          self.exact_pages_map[item.page].png_path = item.path
+        end
+      end
+    end
+  end)
+
+  if not completed_sync and self.load_generation == lgen then
+    self.active_prefetch_handle = h
+  end
+end
+
+function DocLensView:dispatch_viewport_render()
+  self.viewport_render_due = nil
+  if self.mode ~= "exact" or not self.exact_ready or not self.exact_pdf_path or #self.exact_pages == 0 then
+    return
+  end
+
+  local vis, vstart, vend = self:get_visible_page_indices()
+  if #vis == 0 then return end
+
+  -- Phase A: restore LRU-evicted visible pages directly from disk PNGs
+  local restored_any = false
+  local missing_vis = {}
+  local missing_map = {}
+  for _, idx in ipairs(vis) do
+    local p = self.exact_pages_map[idx]
+    if p then
+      if not p.image and p.png_path then
+        if self:attach_page_image(idx, p.png_path, false) then
+          restored_any = true
+        else
+          p.png_path = nil
+        end
+      end
+      if not p.image and not p.png_path then
+        missing_vis[#missing_vis + 1] = idx
+        missing_map[idx] = true
+      end
+    end
+  end
+  if restored_any then
+    core.redraw = true
+  end
+
+  local lgen = self.load_generation
+
+  -- Phase B: prioritize visible pages missing from disk/RAM
+  if #missing_vis > 0 then
+    if self.active_prefetch_handle then
+      pcall(self.active_prefetch_handle.cancel, self.active_prefetch_handle)
+      self.active_prefetch_handle = nil
+      self.prefetch_inflight = false
+    end
+    if self.viewport_inflight then
+      local covers_all = true
+      local prev_set = self.viewport_requested_set or {}
+      for _, idx in ipairs(missing_vis) do
+        if not prev_set[idx] then
+          covers_all = false
+          break
+        end
+      end
+      if covers_all then
+        return
+      end
+      if self.active_render_handle then
+        pcall(self.active_render_handle.cancel, self.active_render_handle)
+        self.active_render_handle = nil
+      end
+      self.viewport_inflight = false
+    end
+
+    local cfg = self:get_config()
+    local render_scale = tonumber(cfg.render_scale) or 1.5
+    local rgen = (self.viewport_render_gen or 0) + 1
+    self.viewport_render_gen = rgen
+    self.viewport_inflight = true
+    self.viewport_requested_set = missing_map
+
+    if self.bg_rendering then
+      self.progress_total = #missing_vis
+      self.progress_page = 0
+    end
+
+    local done_pages = 0
+    local completed_sync = false
+    local h = exact_backend.render_pages(self.exact_pdf_path, self.path, {
+      pages = missing_vis,
+      scale = render_scale,
+      include_markup = self.show_revisions == true,
+      signature = self.signature,
+      priority = "high",
+      coalesce_key = tostring(self.view_id) .. ":base",
+      on_page = function(ev)
+        if self.load_generation ~= lgen then return end
+        done_pages = done_pages + 1
+        self:attach_page_image(ev.page, ev.path, false)
+        if self.bg_rendering then
+          self.progress_page = done_pages
+          self.progress_pct = common.clamp(common.round(100 * done_pages / math.max(1, #missing_vis)), 0, 100)
+          self.loading_message = self:describe_progress_stage("rendering_pages")
+        end
+        core.redraw = true
+      end,
+    }, function(res, err)
+      completed_sync = true
+      if self.load_generation ~= lgen or self.viewport_render_gen ~= rgen then
+        return
+      end
+      self.active_render_handle = nil
+      self.viewport_inflight = false
+      self.viewport_requested_set = nil
+      self.bg_rendering = false
+      self.progress_indeterminate = false
+      self.progress_pct = 100
+      self.display_progress = 100
+
+      if res and res.ok then
+        for _, item in ipairs(res.pages or {}) do
+          local rec = self.exact_pages_map[item.page]
+          if rec and not rec.image then
+            self:attach_page_image(item.page, item.path, false)
+          end
+        end
+        core.redraw = true
+        self:schedule_viewport_render(false)
+      elseif err and err ~= "cancelled" then
+        core.warn("DocLens viewport render failed: %s", tostring(err))
+      end
+    end)
+
+    if not completed_sync and self.load_generation == lgen and self.viewport_render_gen == rgen then
+      self.active_render_handle = h
+    end
+    return
+  end
+
+  if self.bg_rendering then
+    self.bg_rendering = false
+    self.progress_indeterminate = false
+    self.progress_pct = 100
+    self.display_progress = 100
+  end
+
+  -- Phase C: visible pages are crisp; prefetch ±1..2 neighbors gently
+  self:schedule_neighbor_prefetch(vstart, vend, lgen)
+end
+
 function DocLensView:load_exact_mode(force)
+  self:cancel_active_tasks()
   local gen = self.load_generation + 1
   self.load_generation = gen
   self.error_message = nil
@@ -460,6 +1309,12 @@ function DocLensView:load_exact_mode(force)
   self.exact_ready = false
   self.exact_pages = {}
   self.exact_pages_map = {}
+  self.canvas_resident_bytes = 0
+  self.viewport_render_due = nil
+  self.viewport_inflight = false
+  self.prefetch_inflight = false
+  self.viewport_requested_set = nil
+  self.viewport_render_gen = (self.viewport_render_gen or 0) + 1
   self.hd_rerender_due = nil
   self.hd_rerender_inflight = false
   self.hd_rerender_gen = self.hd_rerender_gen + 1
@@ -467,7 +1322,7 @@ function DocLensView:load_exact_mode(force)
   self.progress_pct = 0
   self.display_progress = 0
   self.progress_indeterminate = not self.is_pdf
-  self.progress_stage = self.is_pdf and "pdf_ready" or "starting"
+  self.progress_stage = self.is_pdf and "inspecting_pdf" or "starting"
   self.progress_page = 0
   self.progress_total = 0
   self.progress_start_time = system.get_time()
@@ -477,10 +1332,11 @@ function DocLensView:load_exact_mode(force)
   local cfg = self:get_config()
   local render_scale = tonumber(cfg.render_scale) or 1.5
 
-  exact_backend.prepare_exact(self.path, {
-    scale = render_scale,
+  local completed_sync = false
+  local h = exact_backend.prepare_pdf(self.path, {
     backend = cfg.exact_backend or "auto",
     force = force,
+    include_markup = self.show_revisions == true,
     on_progress = function(ev)
       if self.load_generation ~= gen then return end
       if ev.stage then self.progress_stage = ev.stage end
@@ -488,71 +1344,62 @@ function DocLensView:load_exact_mode(force)
       if ev.backend then self.exact_backend_used = ev.backend end
       if ev.pdf_path then self.exact_pdf_path = ev.pdf_path end
       if ev.page_count then self.progress_total = ev.page_count end
-      if ev.page then self.progress_page = math.max(self.progress_page or 0, ev.page) end
-      if ev.percent ~= nil then self.progress_pct = math.max(self.progress_pct or 0, ev.percent) end
       self.loading_message = self:describe_progress_stage(self.progress_stage)
       core.redraw = true
     end,
-    on_page = function(ev)
-      if self.load_generation ~= gen then return end
-      self.progress_indeterminate = false
-      if self:upsert_exact_page(ev.page, ev.path) then
-        self.exact_ready = true
-        self.loading = false
-        self:layout_exact_pages()
-        if ev.page == 1 and self.pending_scroll_ratio and self.progress_total == 1 then
-          self:apply_scroll_ratio(self.pending_scroll_ratio)
-        end
-        core.redraw = true
-      end
-    end,
-  }, function(res, err)
+  }, function(meta, err)
+    completed_sync = true
+    self.active_export_handle = nil
     if self.load_generation ~= gen then return end
-    self.bg_rendering = false
-    self.progress_indeterminate = false
-    self.progress_pct = 100
-    self.display_progress = 100
-    if not res then
+
+    if not meta then
       self.loading = false
-      if #self.exact_pages == 0 then
-        self.error_message = err or tr("Exact Layout rendering failed.")
-      end
+      self.bg_rendering = false
+      self.progress_indeterminate = false
+      self.error_message = err or tr("Exact Layout rendering failed.")
       core.redraw = true
       return
     end
 
-    self.exact_backend_used = res.backend
-    self.exact_cache_hit = res.cache_hit == true
-    if res.pdf_path then self.exact_pdf_path = res.pdf_path end
+    self.exact_backend_used = meta.backend
+    self.exact_cache_hit = meta.cache_hit == true
+    if meta.pdf_path then self.exact_pdf_path = meta.pdf_path end
 
-    core.add_thread(function()
-      for _, pinfo in ipairs(res.pages or {}) do
-        if self.load_generation ~= gen then return end
-        local pnum = pinfo.page or (#self.exact_pages + 1)
-        if not self.exact_pages_map[pnum] then
-          self:upsert_exact_page(pnum, pinfo.path)
-          coroutine.yield(0)
-        end
-      end
-
-      if self.load_generation ~= gen then return end
+    self:init_exact_placeholders(meta, render_scale)
+    if #self.exact_pages == 0 then
       self.loading = false
-      if #self.exact_pages == 0 then
-        self.error_message = tr("No rendered pages could be loaded.")
-      else
-        self.exact_ready = true
-        self:layout_exact_pages()
-        if self.pending_scroll_ratio then
-          self:apply_scroll_ratio(self.pending_scroll_ratio)
-        end
-      end
+      self.bg_rendering = false
+      self.progress_indeterminate = false
+      self.error_message = tr("No rendered pages could be loaded.")
       core.redraw = true
-    end)
+      return
+    end
+
+    self.exact_ready = true
+    self.loading = false
+    if self.pending_scroll_sync then
+      self:apply_scroll_sync(self.pending_scroll_sync)
+    elseif self.pending_scroll_ratio then
+      self:apply_scroll_ratio(self.pending_scroll_ratio)
+    end
+    self.progress_indeterminate = false
+    self.progress_pct = 0
+    self.display_progress = 0
+    self.bg_rendering = true
+    self._last_vp_scroll_y = self.scroll.y or 0
+    self._last_vp_scroll_to_y = self.scroll.to.y or 0
+    self:dispatch_viewport_render()
+    core.redraw = true
   end)
+
+  if not completed_sync and self.load_generation == gen then
+    self.active_export_handle = h
+  end
 end
 
 function DocLensView:load_current_mode(force)
   self.signature = file_signature(self.path)
+  self.stat_signature = exact_backend.quick_stat_sig(self.path)
   if self.mode == "exact" then
     self:load_exact_mode(force)
   else
@@ -565,7 +1412,8 @@ function DocLensView:set_mode(target_mode)
   if target_mode ~= "reading" and target_mode ~= "exact" then return end
   if self.mode == target_mode then return end
 
-  self.pending_scroll_ratio = self:get_scroll_ratio()
+  self.pending_scroll_sync = self:capture_scroll_sync()
+  self.pending_scroll_ratio = self.pending_scroll_sync.ratio
   self.mode = target_mode
   if self.on_mode_changed then
     pcall(self.on_mode_changed, target_mode)
@@ -576,12 +1424,15 @@ function DocLensView:set_mode(target_mode)
     self.loading = false
     self.bg_rendering = false
     self:sync_md_geometry()
-    self:apply_scroll_ratio(self.pending_scroll_ratio)
+    if self.md_view:is_ready() then
+      self:apply_scroll_sync(self.pending_scroll_sync)
+    end
   elseif target_mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     self.error_message = nil
     self.loading = false
     self:layout_exact_pages()
-    self:apply_scroll_ratio(self.pending_scroll_ratio)
+    self:apply_scroll_sync(self.pending_scroll_sync)
+    self:schedule_viewport_render(true)
   else
     self:load_current_mode(false)
   end
@@ -595,6 +1446,10 @@ end
 
 function DocLensView:toggle_revisions()
   if self.is_pdf then return end
+  if self.mode == "reading" and self.reading_ready and self.md_view and not self.pending_scroll_sync then
+    self.pending_scroll_sync = self:capture_scroll_sync()
+    self.pending_scroll_ratio = self.pending_scroll_sync.ratio
+  end
   self.show_revisions = not self.show_revisions
   if self.reading_ready and self.unzip_dir then
     local parsed = docx_parser.unpacked_to_markdown(self.unzip_dir, {
@@ -604,12 +1459,38 @@ function DocLensView:toggle_revisions()
       self.parse_stats = parsed.stats
       self.outline = parsed.outline or {}
       self:attach_markdown(parsed.markdown, self.unzip_dir)
+      if self.mode == "reading" and self.pending_scroll_sync and self.md_view and self.md_view:is_ready() then
+        self:apply_scroll_sync(self.pending_scroll_sync)
+      end
     end
+  end
+  if self.exact_ready then
+    self.pending_scroll_sync = (self.mode == "exact") and self:capture_scroll_sync() or self.pending_scroll_sync
+    self.pending_scroll_ratio = (self.mode == "exact") and self:get_scroll_ratio() or self.pending_scroll_ratio
+    self:release_all_canvases()
+    self.exact_ready = false
+    self.exact_pages = {}
+    self.exact_pages_map = {}
+    if self.mode == "exact" then
+      self:load_exact_mode(false)
+    end
+  elseif self.mode == "exact" then
+    self:load_exact_mode(false)
   end
   core.redraw = true
 end
 
 function DocLensView:reload(force)
+  if not self.pending_scroll_sync then
+    local has_pos = (self.mode == "reading" and self.reading_ready and self.md_view)
+      or (self.mode == "exact" and self.exact_ready and #self.exact_pages > 0)
+    if has_pos then
+      self.pending_scroll_sync = self:capture_scroll_sync()
+      self.pending_scroll_ratio = self.pending_scroll_sync.ratio
+    end
+  end
+  self:cancel_active_tasks()
+  self:release_all_canvases()
   self.reading_ready = false
   self.exact_ready = false
   self.exact_pages = {}
@@ -664,13 +1545,22 @@ function DocLensView:layout_exact_pages()
 end
 
 function DocLensView:ensure_page_scaled(p)
+  if not p.image and p.png_path then
+    self:attach_page_image(p.index, p.png_path, false)
+  end
+  if not p.image then
+    return nil
+  end
   local tw, th = p.target_w or p.orig_w, p.target_h or p.orig_h
-  local src = (p.hd_image and (p.hd_w or 0) > (p.orig_w or 0)) and p.hd_image or p.image
-  local src_w = (src == p.hd_image) and p.hd_w or p.orig_w
-  local src_h = (src == p.hd_image) and p.hd_h or p.orig_h
+  local base_w = (p.img_w and p.img_w > 0) and p.img_w or p.orig_w
+  local base_h = (p.img_h and p.img_h > 0) and p.img_h or p.orig_h
+  local use_hd = p.hd_image and (p.hd_w or 0) > base_w
+  local src = use_hd and p.hd_image or p.image
+  local src_w = use_hd and p.hd_w or base_w
+  local src_h = use_hd and p.hd_h or base_h
 
   if self.exact_pdf_path and not self.bg_rendering and tw > src_w * 1.15 and src_w < 3100 and not self.hd_rerender_inflight then
-    self.hd_rerender_due = self.hd_rerender_due or (system.get_time() + 0.20)
+    self.hd_rerender_due = self.hd_rerender_due or (system.get_time() + 0.18)
   end
 
   if p.scaled_image and p.scaled_w == tw and p.scaled_h == th and p.scaled_src == src then
@@ -693,19 +1583,17 @@ function DocLensView:trigger_hd_rerender()
   if self.mode ~= "exact" or not self.exact_pdf_path or self.bg_rendering or self.hd_rerender_inflight then
     return
   end
-  local _, _, _, bh = self:get_content_bounds()
-  local view_h = math.max(200, bh)
+  local vis = self:get_visible_page_indices()
   local needed = {}
   local max_tw = 0
-  for _, p in ipairs(self.exact_pages) do
-    local tw = p.target_w or p.orig_w
-    local th = p.target_h or p.orig_h
-    local p_top = p.y_offset
-    local p_bot = p_top + th
-    if p_bot >= self.scroll.y - 120 and p_top <= self.scroll.y + view_h + 120 then
-      local cur_w = (p.hd_image and p.hd_w) or p.orig_w
+  for _, idx in ipairs(vis) do
+    local p = self.exact_pages_map[idx]
+    if p then
+      local tw = p.target_w or p.orig_w
+      local base_w = (p.img_w and p.img_w > 0) and p.img_w or p.orig_w
+      local cur_w = (p.hd_image and p.hd_w) or base_w
       if tw > cur_w * 1.15 and cur_w < 3100 then
-        needed[#needed + 1] = p.index
+        needed[#needed + 1] = idx
         if tw > max_tw then max_tw = tw end
       end
     end
@@ -718,7 +1606,17 @@ function DocLensView:trigger_hd_rerender()
   self.hd_rerender_inflight = true
   core.redraw = true
 
-  exact_backend.rerender_pages(self.exact_pdf_path, self.path, needed, math.min(3200, max_tw), function(res)
+  local completed_sync = false
+  local h = exact_backend.render_pages(self.exact_pdf_path, self.path, {
+    pages = needed,
+    target_width = math.min(3200, max_tw),
+    include_markup = self.show_revisions == true,
+    signature = self.signature,
+    priority = "high",
+    coalesce_key = tostring(self.view_id) .. ":hd",
+  }, function(res)
+    completed_sync = true
+    self.active_hd_handle = nil
     if self.load_generation ~= lgen then return end
     if self.hd_rerender_gen ~= rgen then
       self.hd_rerender_inflight = false
@@ -728,21 +1626,17 @@ function DocLensView:trigger_hd_rerender()
     self.hd_rerender_inflight = false
     if res and res.ok then
       for _, item in ipairs(res.pages or {}) do
-        local p = self.exact_pages_map[item.page]
-        if p and item.path then
-          local img = canvas.load_image(item.path)
-          if img then
-            local iw, ih = img:get_size()
-            p.hd_image = img
-            p.hd_w = iw
-            p.hd_h = ih
-            p.scaled_image = nil
-          end
+        if item.path then
+          self:attach_page_image(item.page, item.path, true)
         end
       end
     end
     core.redraw = true
   end)
+
+  if not completed_sync and self.load_generation == lgen and self.hd_rerender_gen == rgen then
+    self.active_hd_handle = h
+  end
 end
 
 function DocLensView:zoom_in()
@@ -783,11 +1677,14 @@ function DocLensView:zoom_fit()
   self.hd_rerender_due = nil
   for _, p in ipairs(self.exact_pages) do
     p.hd_image = nil
-    p.hd_w = nil
-    p.hd_h = nil
+    p.hd_w = 0
+    p.hd_h = 0
     p.scaled_image = nil
+    p.scaled_src = nil
   end
   self:layout_exact_pages()
+  self:enforce_canvas_lru()
+  self:schedule_viewport_render(false)
   core.redraw = true
 end
 
@@ -796,8 +1693,18 @@ function DocLensView:scroll_to_page(page_idx)
   page_idx = common.clamp(page_idx, 1, #self.exact_pages)
   local p = self.exact_pages[page_idx]
   if p then
-    self.scroll.to.y = math.max(0, p.y_offset - style.padding.y / 2)
+    local target_y = math.max(0, p.y_offset - style.padding.y / 2)
+    local _, _, _, bh = self:get_content_bounds()
+    local view_h = math.max(200, bh)
+    self.scroll.to.y = target_y
+    if math.abs(target_y - (self.scroll.y or 0)) > view_h * 1.5 then
+      self.scroll.y = target_y
+    end
+    if self.size.y > 0 then
+      self:clamp_scroll_position()
+    end
     self.current_page = page_idx
+    self:schedule_viewport_render(true)
     core.redraw = true
   end
 end
@@ -867,10 +1774,14 @@ function DocLensView:update()
     local now = system.get_time()
     if now - (self.last_watch_check or 0) >= 1.5 then
       self.last_watch_check = now
-      local cur_sig = file_signature(self.path)
-      if cur_sig and self.signature and cur_sig ~= self.signature and not self.loading and not self.bg_rendering then
-        self.signature = cur_sig
-        self:reload(true)
+      local cur_stat = exact_backend.quick_stat_sig(self.path)
+      if cur_stat and cur_stat ~= self.stat_signature then
+        self.stat_signature = cur_stat
+        local cur_sig = file_signature(self.path)
+        if cur_sig and self.signature and cur_sig ~= self.signature and not self.loading and not self.bg_rendering then
+          self.signature = cur_sig
+          self:reload(true)
+        end
       end
     end
   end
@@ -878,6 +1789,13 @@ function DocLensView:update()
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
     self.md_view:update()
+    if self.md_view:is_ready() then
+      if self.pending_scroll_sync then
+        self:apply_scroll_sync(self.pending_scroll_sync)
+      elseif self.pending_scroll_ratio then
+        self:apply_scroll_ratio(self.pending_scroll_ratio)
+      end
+    end
   elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     local prev_w = self._last_exact_layout_w
     if prev_w ~= self.size.x then
@@ -886,11 +1804,18 @@ function DocLensView:update()
         self:layout_exact_pages()
       end
     end
-    local view_mid = self.scroll.y + math.max(0, self.size.y - self:toolbar_height()) * 0.35
-    for i, p in ipairs(self.exact_pages) do
-      if view_mid >= p.y_offset then
-        self.current_page = i
-      end
+    self:update_current_page()
+    local sy = self.scroll.y or 0
+    local sty = self.scroll.to.y or 0
+    if math.abs(sy - (self._last_vp_scroll_y or 0)) > 20 * SCALE
+       or math.abs(sty - (self._last_vp_scroll_to_y or 0)) > 20 * SCALE
+    then
+      self._last_vp_scroll_y = sy
+      self._last_vp_scroll_to_y = sty
+      self:schedule_viewport_render(false)
+    end
+    if self.viewport_render_due and system.get_time() >= self.viewport_render_due then
+      self:dispatch_viewport_render()
     end
   end
 end
@@ -928,11 +1853,9 @@ function DocLensView:build_toolbar_buttons()
     add_btn("exact", tr("Exact Layout"), self.mode == "exact", false, function()
       self:set_mode("exact")
     end)
-    if self.mode == "reading" then
-      add_btn("revisions", tr("Revisions"), self.show_revisions, false, function()
-        self:toggle_revisions()
-      end)
-    end
+    add_btn("revisions", tr("Revisions"), self.show_revisions, false, function()
+      self:toggle_revisions()
+    end)
   else
     add_btn("pdf_badge", tr("PDF Layout"), true, true, nil)
   end
@@ -1093,6 +2016,7 @@ function DocLensView:draw_exact_pages()
   core.push_clip_rect(bx, by, bw, bh)
   local ox, oy = self:get_content_offset()
   local page_start_y_base = oy + self:toolbar_height()
+  local saw_missing = false
 
   for _, p in ipairs(self.exact_pages) do
     local tw = p.target_w or p.orig_w
@@ -1111,9 +2035,18 @@ function DocLensView:draw_exact_pages()
       renderer.draw_rect(draw_x - 1, draw_y - 1, tw + 2, th + 2, style.divider)
       renderer.draw_rect(draw_x, draw_y, tw, th, { 255, 255, 255, 255 })
       if scaled then
+        self:touch_page_lru(p)
         renderer.draw_canvas(scaled, draw_x, draw_y)
+      else
+        saw_missing = true
+        local ph = string.format("%s %d / %d", tr("Rendering page"), p.index, #self.exact_pages)
+        common.draw_text(style.font, { 120, 126, 136, 255 }, ph, "center", draw_x, draw_y, tw, th)
       end
     end
+  end
+
+  if saw_missing and not self.viewport_inflight and self.viewport_render_due == nil then
+    self:schedule_viewport_render(false)
   end
 
   core.pop_clip_rect()
@@ -1251,6 +2184,7 @@ function DocLensView:on_mouse_wheel(y, x)
       self.scroll.to.y = self.scroll.to.y - dy * step
     end
     self:clamp_scroll_position()
+    self:schedule_viewport_render(false)
     core.redraw = true
     return true
   end

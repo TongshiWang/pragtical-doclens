@@ -9,7 +9,8 @@ param(
   [double]$Scale = 1.5,
   [int[]]$PageNumbers,
   [int]$TargetWidth = 0,
-  [string]$Backend = 'auto'
+  [string]$Backend = 'auto',
+  [bool]$IncludeMarkup = $false
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,46 +19,73 @@ $ErrorActionPreference = 'Stop'
 if ($JobFile) {
   $jobRaw = [System.IO.File]::ReadAllText($JobFile, [System.Text.Encoding]::UTF8)
   $job = $jobRaw | ConvertFrom-Json
-  if ($job.action)       { $Action = [string]$job.action }
-  if ($job.input_path)   { $InputPath = [string]$job.input_path }
-  if ($job.out_pdf)      { $OutPdf = [string]$job.out_pdf }
-  if ($job.out_docx)     { $OutDocx = [string]$job.out_docx }
-  if ($job.pages_dir)    { $PagesDir = [string]$job.pages_dir }
-  if ($job.scale)        { $Scale = [double]$job.scale }
-  if ($job.pages)        { $PageNumbers = @($job.pages | ForEach-Object { [int]$_ }) }
-  if ($job.target_width) { $TargetWidth = [int]$job.target_width }
-  if ($job.backend)      { $Backend = [string]$job.backend }
-  if ($job.result_file)  { $ResultFile = [string]$job.result_file }
+  if ($job.action)                    { $Action = [string]$job.action }
+  if ($job.input_path)                { $InputPath = [string]$job.input_path }
+  if ($job.out_pdf)                   { $OutPdf = [string]$job.out_pdf }
+  if ($job.out_docx)                  { $OutDocx = [string]$job.out_docx }
+  if ($job.pages_dir)                 { $PagesDir = [string]$job.pages_dir }
+  if ($job.scale)                     { $Scale = [double]$job.scale }
+  if ($job.pages)                     { $PageNumbers = @($job.pages | ForEach-Object { [int]$_ }) }
+  if ($job.target_width)              { $TargetWidth = [int]$job.target_width }
+  if ($job.backend)                   { $Backend = [string]$job.backend }
+  if ($job.result_file)               { $ResultFile = [string]$job.result_file }
+  if ($null -ne $job.include_markup)  { $IncludeMarkup = [bool]$job.include_markup }
 }
 
 function Emit-Event {
   param($Obj)
-  $line = $Obj | ConvertTo-Json -Depth 5 -Compress
+  $line = $Obj | ConvertTo-Json -Depth 6 -Compress
   [Console]::Out.WriteLine($line)
   [Console]::Out.Flush()
 }
 
+function Atomic-MoveFile {
+  param([string]$TempPath, [string]$DestPath)
+  if (-not (Test-Path -LiteralPath $TempPath)) {
+    throw "Temp output file missing: $TempPath"
+  }
+  $item = Get-Item -LiteralPath $TempPath
+  if ($item.Length -le 0) {
+    Remove-Item -LiteralPath $TempPath -Force -ErrorAction SilentlyContinue
+    throw "Generated empty output file: $DestPath"
+  }
+  $destDir = Split-Path -Parent $DestPath
+  if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+    $null = New-Item -ItemType Directory -Path $destDir -Force
+  }
+  if (Test-Path -LiteralPath $DestPath) {
+    [System.IO.File]::Delete($DestPath)
+  }
+  [System.IO.File]::Move($TempPath, $DestPath)
+}
+
 function Emit-Result {
   param($Obj)
-  $jsonPretty = $Obj | ConvertTo-Json -Depth 5
+  $jsonPretty = $Obj | ConvertTo-Json -Depth 6
   if ($ResultFile) {
     $rDir = Split-Path -Parent $ResultFile
     if ($rDir -and -not (Test-Path -LiteralPath $rDir)) {
       $null = New-Item -ItemType Directory -Path $rDir -Force
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($ResultFile, $jsonPretty, $utf8NoBom)
+    $tmpRes = $ResultFile + '.tmp_' + $PID + '_' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+    [System.IO.File]::WriteAllText($tmpRes, $jsonPretty, $utf8NoBom)
+    if (Test-Path -LiteralPath $ResultFile) {
+      [System.IO.File]::Delete($ResultFile)
+    }
+    [System.IO.File]::Move($tmpRes, $ResultFile)
   }
   Emit-Event $Obj
 }
 
 function Fail-Result {
-  param([string]$Code, [string]$Message)
+  param([string]$Code, [string]$Message, [string[]]$Details)
   Emit-Result ([PSCustomObject]@{
     event = 'done'
     ok = $false
     code = $Code
     error = $Message
+    backend_errors = if ($Details) { $Details } else { @() }
   })
   exit 0
 }
@@ -95,14 +123,128 @@ function Find-LibreOffice {
 }
 
 $script:ExportModeTag = 'unknown'
+$script:OpenMs = 0.0
+$script:ExportMs = 0.0
+$script:AnchorsMs = 0.0
+$script:DocAnchors = @()
+$script:BackendErrors = @()
+
+function Get-WordHeadingAnchors {
+  param($Doc)
+  $swA = [System.Diagnostics.Stopwatch]::StartNew()
+  $raw = New-Object System.Collections.ArrayList
+  $seenPos = @{}
+  $maxAnchors = 200
+  $docEnd = 0
+  try { $docEnd = [int]$Doc.Content.End } catch { return ,@() }
+  if ($docEnd -le 0) { return ,@() }
+
+  $addAnchor = {
+    param($RangeObj, [int]$Lvl)
+    if ($raw.Count -ge $maxAnchors) { return $false }
+    try {
+      $pos = [int]$RangeObj.Start
+      if ($seenPos.ContainsKey($pos)) { return $true }
+      $txt = [string]$RangeObj.Text
+      $txt = ($txt -replace "[\r\n\a\v\x00-\x1F]+", " ").Trim()
+      if (-not $txt) { return $true }
+      if ($txt.Length -gt 120) { $txt = $txt.Substring(0, 120) }
+      $ptRng = $RangeObj.Duplicate
+      $ptRng.Collapse(1) # wdCollapseStart
+      $pg = [int]$ptRng.Information(3) # wdActiveEndPageNumber
+      $yPt = [double]$ptRng.Information(6) # wdVerticalPositionRelativeToPage
+      $pgH = 792.0
+      try {
+        $h = [double]$ptRng.PageSetup.PageHeight
+        if ($h -gt 1.0) { $pgH = $h }
+      } catch {}
+      $yRatio = [Math]::Round([Math]::Min(1.0, [Math]::Max(0.0, $yPt / $pgH)), 4)
+      $seenPos[$pos] = $true
+      [void]$raw.Add([PSCustomObject]@{
+        char_pos = $pos
+        level = $Lvl
+        text = $txt
+        page = [Math]::Max(1, $pg)
+        y_ratio = $yRatio
+      })
+    } catch {}
+    return ($raw.Count -lt $maxAnchors)
+  }
+
+  $styles = @(@(-2, 1), @(-3, 2), @(-4, 3), @(-5, 4))
+  foreach ($pair in $styles) {
+    if ($swA.ElapsedMilliseconds -ge 1500 -or $raw.Count -ge $maxAnchors) { break }
+    $styleId = [int]$pair[0]
+    $lvl = [int]$pair[1]
+    try {
+      $styleObj = $Doc.Styles.Item($styleId)
+      if ($null -eq $styleObj) { continue }
+      $rng = $Doc.Content
+      $f = $rng.Find
+      $f.ClearFormatting()
+      $f.Style = $styleObj
+      $f.Text = ""
+      $f.Forward = $true
+      $f.Wrap = 0 # wdFindStop
+      $f.Format = $true
+      $prevStart = -1
+      while ($swA.ElapsedMilliseconds -lt 1500 -and $raw.Count -lt $maxAnchors -and $f.Execute()) {
+        $s = [int]$rng.Start
+        $e = [int]$rng.End
+        if ($s -le $prevStart) { break }
+        $prevStart = $s
+        $cont = & $addAnchor $rng $lvl
+        if (-not $cont) { break }
+        $nextStart = [Math]::Max($s + 1, $e)
+        if ($nextStart -ge $docEnd) { break }
+        $rng.SetRange($nextStart, $docEnd)
+      }
+    } catch {}
+  }
+
+  if ($raw.Count -lt 2 -and $swA.ElapsedMilliseconds -lt 1200) {
+    try {
+      $pCount = [int]$Doc.Paragraphs.Count
+      if ($pCount -le 400) {
+        foreach ($p in $Doc.Paragraphs) {
+          if ($swA.ElapsedMilliseconds -ge 1500 -or $raw.Count -ge $maxAnchors) { break }
+          try {
+            $ol = [int]$p.OutlineLevel
+            if ($ol -ge 1 -and $ol -le 6) {
+              $cont = & $addAnchor $p.Range $ol
+              if (-not $cont) { break }
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  $swA.Stop()
+  $script:AnchorsMs = [Math]::Round($swA.Elapsed.TotalMilliseconds, 1)
+  $sorted = @($raw | Sort-Object -Property char_pos)
+  $out = New-Object System.Collections.ArrayList
+  foreach ($a in $sorted) {
+    [void]$out.Add([PSCustomObject]@{
+      level = $a.level
+      text = $a.text
+      page = $a.page
+      y_ratio = $a.y_ratio
+    })
+  }
+  return ,$out.ToArray()
+}
 
 function Invoke-OfficeComExport {
   param(
     [string]$ProgId,
     [string]$SrcPath,
     [string]$DestPath,
-    [int]$Kind # 1 = PDF, 2 = DOCX
+    [int]$Kind, # 1 = PDF, 2 = DOCX
+    [bool]$WithMarkup = $false
   )
+  $script:DocAnchors = @()
+  $script:AnchorsMs = 0.0
   $procName = if ($ProgId -like '*KWPS*' -or $ProgId -like '*Kwps*') { 'wps' } else { 'WINWORD' }
   $beforePids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
   $app = $null
@@ -110,42 +252,77 @@ function Invoke-OfficeComExport {
   $doc = $null
   $spawnedPids = @()
 
+  [string]$destDir = Split-Path -Parent $DestPath
+  if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+    $null = New-Item -ItemType Directory -Path $destDir -Force
+  }
+  [string]$destExt = [System.IO.Path]::GetExtension($DestPath)
+  [string]$tmpDest = [System.IO.Path]::Combine($destDir, ('doclens_tmp_' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + $destExt))
+
   try {
     $t = [Type]::GetTypeFromProgID($ProgId)
     if ($null -eq $t) { throw "ProgID not registered: $ProgId" }
     $app = [Activator]::CreateInstance($t)
     $afterPids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
     $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
+    $ownedPid = if ($spawnedPids.Count -eq 1) { [int]$spawnedPids[0] } else { 0 }
 
     $app.Visible = $false
     $app.DisplayAlerts = 0
     try { $app.ScreenUpdating = $false } catch {}
     try { $app.AutomationSecurity = 3 } catch {}
 
-    Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true })
+    Emit-Event ([PSCustomObject]@{
+      event = 'stage'
+      stage = 'exporting_pdf'
+      indeterminate = $true
+      owned_com_pid = $ownedPid
+    })
 
     $docs = $app.Documents
-    $doc = $docs.Open($SrcPath, $false, $true, $false)
+    $swOpen = [System.Diagnostics.Stopwatch]::StartNew()
+    $doc = $docs.Open([string]$SrcPath, $false, $true, $false)
+    $swOpen.Stop()
+    $script:OpenMs = [Math]::Round($swOpen.Elapsed.TotalMilliseconds, 1)
+
+    $swExp = [System.Diagnostics.Stopwatch]::StartNew()
     if ($Kind -eq 1) {
-      # High-fidelity print quality (wdExportOptimizeForPrint = 0), skipping heavy doc structure tags/properties
+      [int]$itemVal = if ($WithMarkup) { 7 } else { 0 }
+      $desiredTag = if ($WithMarkup) { 'print_markup' } else { 'print_fast' }
       try {
-        $doc.ExportAsFixedFormat($DestPath, 17, $false, 0, 0, 1, 1, 0, $false, $false, 0, $false, $false, $false)
-        $script:ExportModeTag = 'print_fast'
+        # wdExportFormatPDF = 17, OptimizeFor = 0 (print), Item = 0 (content) or 7 (with markup)
+        $doc.ExportAsFixedFormat([string]$tmpDest, 17, $false, 0, 0, 1, 1, [int]$itemVal, $false, $false, 0, $false, $false, $false)
+        $script:ExportModeTag = $desiredTag
       } catch {
         try {
-          $doc.ExportAsFixedFormat($DestPath, 17, $false, 0)
-          $script:ExportModeTag = 'print_short'
+          $doc.ExportAsFixedFormat([string]$tmpDest, 17, $false, 0)
+          $script:ExportModeTag = if ($WithMarkup) { 'print_short_nomarkup' } else { 'print_short' }
         } catch {
-          $doc.SaveAs2($DestPath, 17)
+          $doc.SaveAs2([string]$tmpDest, 17)
           $script:ExportModeTag = 'save_as2'
         }
       }
     } else {
-      $doc.SaveAs2($DestPath, 16)
+      $doc.SaveAs2([string]$tmpDest, 16)
       $script:ExportModeTag = 'doc_to_docx'
     }
+    $swExp.Stop()
+    $script:ExportMs = [Math]::Round($swExp.Elapsed.TotalMilliseconds, 1)
+
+    if ($Kind -eq 1) {
+      try {
+        $script:DocAnchors = Get-WordHeadingAnchors -Doc $doc
+      } catch {
+        $script:DocAnchors = @()
+      }
+    }
+
+    Atomic-MoveFile -TempPath $tmpDest -DestPath $DestPath
   }
   finally {
+    if (Test-Path -LiteralPath $tmpDest) {
+      Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+    }
     if ($null -ne $doc) {
       try { $doc.Close(0) } catch {}
       try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) } catch {}
@@ -154,11 +331,14 @@ function Invoke-OfficeComExport {
       try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($docs) } catch {}
     }
     if ($null -ne $app) {
-      try {
-        $nt = $app.NormalTemplate
-        $nt.Saved = $true
-        [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($nt)
-      } catch {}
+      # Only suppress NormalTemplate dirty state when we confirmed a private COM instance
+      if ($spawnedPids.Count -gt 0) {
+        try {
+          $nt = $app.NormalTemplate
+          $nt.Saved = $true
+          [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($nt)
+        } catch {}
+      }
       try { $app.Quit(0) } catch {}
       try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($app) } catch {}
     }
@@ -181,7 +361,8 @@ function Convert-Document {
     [string]$SrcPath,
     [string]$DestPath,
     [int]$Kind,
-    [string]$PrefBackend
+    [string]$PrefBackend,
+    [bool]$WithMarkup = $false
   )
 
   $order = switch ($PrefBackend) {
@@ -191,18 +372,19 @@ function Convert-Document {
     default       { @('word', 'wps', 'libreoffice') }
   }
 
-  $errors = @()
+  $script:BackendErrors = @()
   foreach ($b in $order) {
     if ($b -eq 'word') {
       if ($null -ne [Type]::GetTypeFromProgID('Word.Application')) {
         try {
-          Invoke-OfficeComExport -ProgId 'Word.Application' -SrcPath $SrcPath -DestPath $DestPath -Kind $Kind
+          Invoke-OfficeComExport -ProgId 'Word.Application' -SrcPath $SrcPath -DestPath $DestPath -Kind $Kind -WithMarkup $WithMarkup
           if (Test-Path -LiteralPath $DestPath) { return 'word' }
+          $script:BackendErrors += 'Word COM: output file missing after export'
         } catch {
-          $errors += "Word COM: $($_.Exception.Message)"
+          $script:BackendErrors += "Word COM: $($_.Exception.Message)"
         }
       } else {
-        $errors += 'Word COM: not installed'
+        $script:BackendErrors += 'Word COM: not installed'
       }
     }
     elseif ($b -eq 'wps') {
@@ -212,48 +394,80 @@ function Convert-Document {
       }
       if ($prog) {
         try {
-          Invoke-OfficeComExport -ProgId $prog -SrcPath $SrcPath -DestPath $DestPath -Kind $Kind
+          Invoke-OfficeComExport -ProgId $prog -SrcPath $SrcPath -DestPath $DestPath -Kind $Kind -WithMarkup $WithMarkup
           if (Test-Path -LiteralPath $DestPath) { return 'wps' }
+          $script:BackendErrors += 'WPS COM: output file missing after export'
         } catch {
-          $errors += "WPS COM: $($_.Exception.Message)"
+          $script:BackendErrors += "WPS COM: $($_.Exception.Message)"
         }
       } else {
-        $errors += 'WPS COM: not installed'
+        $script:BackendErrors += 'WPS COM: not installed'
       }
     }
     elseif ($b -eq 'libreoffice') {
       $soffice = Find-LibreOffice
       if ($soffice) {
         try {
-          Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true })
+          Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true; owned_com_pid = 0 })
           $fmt = if ($Kind -eq 1) { 'pdf' } else { 'docx' }
           $outDir = Split-Path -Parent $DestPath
-          $tmpOutDir = Join-Path $outDir ('lo_' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+          [string]$tmpOutDir = [System.IO.Path]::Combine($outDir, ('lo_' + [Guid]::NewGuid().ToString('N').Substring(0, 8)))
           $null = New-Item -ItemType Directory -Path $tmpOutDir -Force
           try {
+            $swExp = [System.Diagnostics.Stopwatch]::StartNew()
             $p = Start-Process -FilePath $soffice -ArgumentList @('--headless', '--norestore', '--convert-to', $fmt, '--outdir', $tmpOutDir, $SrcPath) -NoNewWindow -PassThru -Wait
+            $swExp.Stop()
+            $script:ExportMs = [Math]::Round($swExp.Elapsed.TotalMilliseconds, 1)
             if ($p.ExitCode -eq 0) {
               $produced = Get-ChildItem -LiteralPath $tmpOutDir -Filter "*.$fmt" | Select-Object -First 1
               if ($produced) {
-                Move-Item -LiteralPath $produced.FullName -Destination $DestPath -Force
+                Atomic-MoveFile -TempPath $produced.FullName -DestPath $DestPath
                 $script:ExportModeTag = 'libreoffice'
                 return 'libreoffice'
               }
             }
-            $errors += "LibreOffice exited $($p.ExitCode)"
+            $script:BackendErrors += "LibreOffice exited $($p.ExitCode)"
           } finally {
             Remove-Item -LiteralPath $tmpOutDir -Recurse -Force -ErrorAction SilentlyContinue
           }
         } catch {
-          $errors += "LibreOffice: $($_.Exception.Message)"
+          $script:BackendErrors += "LibreOffice: $($_.Exception.Message)"
         }
       } else {
-        $errors += 'LibreOffice: not installed'
+        $script:BackendErrors += 'LibreOffice: not installed'
       }
     }
   }
 
-  throw ("No exact-layout converter succeeded. " + ($errors -join '; '))
+  throw ("No exact-layout converter succeeded. " + ($script:BackendErrors -join '; '))
+}
+
+function Init-WinRTPdf {
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $script:AsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+  })[0]
+  $script:AsTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+  })[0]
+  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.StorageFolder, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.CreationCollisionOption, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
+  $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
+  $null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime]
+}
+
+function Await-WinRT {
+  param($Op, [Type]$ResultType)
+  if ($null -eq $ResultType) {
+    $t = $script:AsTaskAction.Invoke($null, @($Op))
+    $t.Wait()
+  } else {
+    $t = $script:AsTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($Op))
+    $t.Wait()
+    return $t.Result
+  }
 }
 
 try {
@@ -267,7 +481,7 @@ try {
     Fail-Result -Code 'encrypted' -Message 'This .docx file is encrypted / password-protected (OLE container) and cannot be opened without a password.'
   }
 
-  if ($Action -eq 'export_and_render' -or $Action -eq 'doc_to_docx') {
+  if ($Action -eq 'export_and_render' -or $Action -eq 'export_pdf' -or $Action -eq 'doc_to_docx') {
     Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'starting'; indeterminate = $true })
   }
 
@@ -275,7 +489,7 @@ try {
     if (-not $OutDocx) { Fail-Result -Code 'bad_args' -Message 'Missing OutDocx' }
     $null = New-Item -ItemType Directory -Path (Split-Path -Parent $OutDocx) -Force
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $used = Convert-Document -SrcPath $resolvedInput -DestPath $OutDocx -Kind 2 -PrefBackend $Backend
+    $used = Convert-Document -SrcPath $resolvedInput -DestPath $OutDocx -Kind 2 -PrefBackend $Backend -WithMarkup $false
     $sw.Stop()
     Emit-Result ([PSCustomObject]@{
       event = 'done'
@@ -283,6 +497,8 @@ try {
       backend = $used
       docx_path = $OutDocx
       word_ms = [Math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+      open_ms = $script:OpenMs
+      export_ms = $script:ExportMs
     })
     exit 0
   }
@@ -291,16 +507,16 @@ try {
   $wordMs = 0.0
   $pdfToRender = $resolvedInput
 
-  if ($Action -eq 'export_and_render') {
+  if ($Action -eq 'export_and_render' -or $Action -eq 'export_pdf') {
     if (-not $OutPdf) { Fail-Result -Code 'bad_args' -Message 'Missing OutPdf' }
     $null = New-Item -ItemType Directory -Path (Split-Path -Parent $OutPdf) -Force
     $swW = [System.Diagnostics.Stopwatch]::StartNew()
-    $usedBackend = Convert-Document -SrcPath $resolvedInput -DestPath $OutPdf -Kind 1 -PrefBackend $Backend
+    $usedBackend = Convert-Document -SrcPath $resolvedInput -DestPath $OutPdf -Kind 1 -PrefBackend $Backend -WithMarkup $IncludeMarkup
     $swW.Stop()
     $wordMs = [Math]::Round($swW.Elapsed.TotalMilliseconds, 1)
     $pdfToRender = $OutPdf
   }
-  elseif ($Action -eq 'render_pdf_only') {
+  elseif ($Action -eq 'render_pdf_only' -or $Action -eq 'inspect_pdf') {
     $pdfToRender = if ($OutPdf -and (Test-Path -LiteralPath $OutPdf)) { $OutPdf } else { $resolvedInput }
   }
   elseif ($Action -eq 'render_pages') {
@@ -310,42 +526,59 @@ try {
     Fail-Result -Code 'bad_args' -Message "Unknown action: $Action"
   }
 
-  if (-not $PagesDir) { Fail-Result -Code 'bad_args' -Message 'Missing PagesDir' }
-  $null = New-Item -ItemType Directory -Path $PagesDir -Force
+  Init-WinRTPdf
 
-  Add-Type -AssemblyName System.Runtime.WindowsRuntime
-  $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-  })[0]
-  $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
-  })[0]
-
-  function Await-WinRT {
-    param($Op, [Type]$ResultType)
-    if ($null -eq $ResultType) {
-      $t = $asTaskAction.Invoke($null, @($Op))
-      $t.Wait()
-    } else {
-      $t = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($Op))
-      $t.Wait()
-      return $t.Result
-    }
-  }
-
-  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
-  $null = [Windows.Storage.StorageFolder, Windows.Storage, ContentType = WindowsRuntime]
-  $null = [Windows.Storage.CreationCollisionOption, Windows.Storage, ContentType = WindowsRuntime]
-  $null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
-  $null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
-  $null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime]
-
-  $swR = [System.Diagnostics.Stopwatch]::StartNew()
+  $swLoad = [System.Diagnostics.Stopwatch]::StartNew()
   $sfPdf = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync((Resolve-Path -LiteralPath $pdfToRender).Path)) ([Windows.Storage.StorageFile])
   $pdfDoc = Await-WinRT ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sfPdf)) ([Windows.Data.Pdf.PdfDocument])
-  $pagesFolder = Await-WinRT ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync((Resolve-Path -LiteralPath $PagesDir).Path)) ([Windows.Storage.StorageFolder])
-
+  $swLoad.Stop()
+  $loadMs = [Math]::Round($swLoad.Elapsed.TotalMilliseconds, 1)
   $totalPages = [int]$pdfDoc.PageCount
+
+  if ($Action -eq 'export_pdf' -or $Action -eq 'inspect_pdf') {
+    $swInsp = [System.Diagnostics.Stopwatch]::StartNew()
+    $pageSizes = @()
+    for ($pi = 0; $pi -lt $totalPages; $pi++) {
+      $pg = $pdfDoc.GetPage([uint32]$pi)
+      try {
+        $sz = $pg.Size
+        $pageSizes += [PSCustomObject]@{
+          page = ($pi + 1)
+          w = [Math]::Round([double]$sz.Width, 2)
+          h = [Math]::Round([double]$sz.Height, 2)
+        }
+      } finally {
+        $pg.Dispose()
+      }
+    }
+    $swInsp.Stop()
+    Emit-Result ([PSCustomObject]@{
+      event = 'done'
+      ok = $true
+      backend = $usedBackend
+      export_mode = $script:ExportModeTag
+      include_markup = $IncludeMarkup
+      pdf_path = $pdfToRender
+      page_count = $totalPages
+      page_sizes = $pageSizes
+      word_ms = $wordMs
+      open_ms = $script:OpenMs
+      export_ms = $script:ExportMs
+      anchors_ms = $script:AnchorsMs
+      anchors = $script:DocAnchors
+      load_ms = $loadMs
+      inspect_ms = [Math]::Round($swInsp.Elapsed.TotalMilliseconds, 1)
+    })
+    exit 0
+  }
+
+  if (-not $PagesDir) { Fail-Result -Code 'bad_args' -Message 'Missing PagesDir' }
+  $null = New-Item -ItemType Directory -Path $PagesDir -Force
+  $resolvedPagesDir = (Resolve-Path -LiteralPath $PagesDir).Path
+
+  $swR = [System.Diagnostics.Stopwatch]::StartNew()
+  $pagesFolder = Await-WinRT ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($resolvedPagesDir)) ([Windows.Storage.StorageFolder])
+
   $targetList = @()
   if ($Action -eq 'render_pages' -and $PageNumbers -and $PageNumbers.Count -gt 0) {
     foreach ($pn in $PageNumbers) {
@@ -383,13 +616,15 @@ try {
       $outH = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Height * $Scale)))
       $pngName = "page_${pnum}.png"
     }
-    $pngPath = Join-Path (Resolve-Path -LiteralPath $PagesDir).Path $pngName
+    [string]$pngPath = [System.IO.Path]::Combine($resolvedPagesDir, $pngName)
+    [string]$tmpPngName = ".tmp_${PID}_${pnum}_" + [Guid]::NewGuid().ToString('N').Substring(0, 6) + ".png"
+    [string]$tmpPngPath = [System.IO.Path]::Combine($resolvedPagesDir, $tmpPngName)
 
     $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
     $opts.DestinationWidth = $outW
     $opts.DestinationHeight = $outH
 
-    $sfPng = Await-WinRT ($pagesFolder.CreateFileAsync($pngName, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+    $sfPng = Await-WinRT ($pagesFolder.CreateFileAsync($tmpPngName, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
     $stream = Await-WinRT ($sfPng.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
     try {
       Await-WinRT ($page.RenderToStreamAsync($stream, $opts)) $null
@@ -399,6 +634,7 @@ try {
       $stream.Dispose()
       $page.Dispose()
     }
+    Atomic-MoveFile -TempPath $tmpPngPath -DestPath $pngPath
 
     $doneCount++
     $pageObj = [PSCustomObject]@{
@@ -409,20 +645,18 @@ try {
     }
     $pages += $pageObj
 
-    if ($Action -ne 'render_pages') {
-      $pct = [int][Math]::Round(100.0 * $doneCount / $renderCount)
-      Emit-Event ([PSCustomObject]@{
-        event = 'page'
-        stage = 'rendering_pages'
-        indeterminate = $false
-        page = $pnum
-        page_count = $totalPages
-        path = $pngPath
-        width = [int]$outW
-        height = [int]$outH
-        percent = $pct
-      })
-    }
+    $pct = [int][Math]::Round(100.0 * $doneCount / $renderCount)
+    Emit-Event ([PSCustomObject]@{
+      event = 'page'
+      stage = 'rendering_pages'
+      indeterminate = $false
+      page = $pnum
+      page_count = $totalPages
+      path = $pngPath
+      width = [int]$outW
+      height = [int]$outH
+      percent = $pct
+    })
   }
   $swR.Stop()
 
@@ -431,13 +665,17 @@ try {
     ok = $true
     backend = $usedBackend
     export_mode = $script:ExportModeTag
+    include_markup = $IncludeMarkup
     pdf_path = $pdfToRender
     page_count = $totalPages
     pages = $pages
     word_ms = $wordMs
+    open_ms = $script:OpenMs
+    export_ms = $script:ExportMs
+    load_ms = $loadMs
     render_ms = [Math]::Round($swR.Elapsed.TotalMilliseconds, 1)
   })
 }
 catch {
-  Fail-Result -Code 'convert_error' -Message $_.Exception.Message
+  Fail-Result -Code 'convert_error' -Message $_.Exception.Message -Details $script:BackendErrors
 }

@@ -5,8 +5,18 @@ local json = require "core.json"
 
 local backend = {}
 
+backend.CACHE_SCHEMA_VERSION = 2
+
 local CACHE_ROOT = USERDIR .. PATHSEP .. "cache" .. PATHSEP .. "doclens"
 local HELPER_PS1 = USERDIR .. "/plugins/doclens/helpers/win_render.ps1"
+local WIN_PDF_WORKER_PS1 = USERDIR .. "/plugins/doclens/helpers/win_pdf_worker.ps1"
+local WORKER_IDLE_TIMEOUT_SEC = 45
+
+local job_seq = 0
+local function next_id(prefix)
+  job_seq = job_seq + 1
+  return string.format("%s_%d_%d", prefix or "job", math.floor((system.get_time() or 0) * 1000) % 1000000, job_seq)
+end
 
 local function path_hash(str)
   local first, second = 5381, 0
@@ -27,10 +37,46 @@ function backend.cache_dir_for(path)
   return CACHE_ROOT .. PATHSEP .. base .. "-" .. path_hash(norm)
 end
 
-local function file_signature(path)
-  local info = system.get_file_info(path)
+local function hash_bytes_64(data, h1, h2)
+  h1 = h1 or 5381
+  h2 = h2 or 2166136261
+  for i = 1, #data do
+    local b = data:byte(i)
+    h1 = (h1 * 33 + b) % 4294967296
+    h2 = (h2 * 16777619 + b) % 4294967296
+  end
+  return h1, h2
+end
+
+---Fast stat-only signature (`mtime:size`) requiring zero file content reads.
+---@param path string
+---@return string? stat_sig
+function backend.quick_stat_sig(path)
+  local info = path and system.get_file_info(path)
   if not info or info.type ~= "file" then return nil end
-  return string.format("%s:%s", tostring(info.modified or 0), tostring(info.size or 0))
+  return string.format("%s:%d", tostring(info.modified or 0), tonumber(info.size) or 0)
+end
+
+---Compute a versioned fingerprint combining mtime, size, and a full-file streamed content hash.
+---@param path string
+---@return string? fingerprint
+function backend.file_fingerprint(path)
+  local info = path and system.get_file_info(path)
+  if not info or info.type ~= "file" then return nil end
+  local size = tonumber(info.size) or 0
+  local mtime = tostring(info.modified or 0)
+  local fh = io.open(path, "rb")
+  if not fh then
+    return string.format("v%d:%s:%d:unreadable", backend.CACHE_SCHEMA_VERSION, mtime, size)
+  end
+  local h1, h2 = 5381, 2166136261
+  while true do
+    local chunk = fh:read(65536)
+    if not chunk or #chunk == 0 then break end
+    h1, h2 = hash_bytes_64(chunk, h1, h2)
+  end
+  fh:close()
+  return string.format("v%d:%s:%d:%08x%08x", backend.CACHE_SCHEMA_VERSION, mtime, size, h1, h2)
 end
 
 local function read_json(path)
@@ -44,21 +90,37 @@ local function read_json(path)
   return nil
 end
 
-local function write_json(path, tbl)
+local function atomic_write_file(path, content)
   local dir = common.dirname(path)
   if dir then common.mkdirp(dir) end
-  local fh, err = io.open(path, "wb")
+  local tmp = string.format("%s.tmp.%s", path, next_id("w"))
+  local fh, err = io.open(tmp, "wb")
   if not fh then return false, err end
-  fh:write(json.encode(tbl))
+  local ok_w, werr = fh:write(content)
+  fh:flush()
   fh:close()
+  if not ok_w then
+    pcall(os.remove, tmp)
+    return false, werr
+  end
+  pcall(os.remove, path)
+  local ok_mv, merr = os.rename(tmp, path)
+  if not ok_mv then
+    pcall(os.remove, tmp)
+    return false, merr
+  end
   return true
+end
+
+local function write_json_atomic(path, tbl)
+  return atomic_write_file(path, json.encode(tbl))
 end
 
 local function rm_rf(dir)
   local info = system.get_file_info(dir)
   if not info then return end
   if info.type ~= "dir" then
-    os.remove(dir)
+    pcall(os.remove, dir)
     return
   end
   for _, name in ipairs(system.list_dir(dir) or {}) do
@@ -72,31 +134,163 @@ function backend.clear_cache()
   common.mkdirp(CACHE_ROOT)
 end
 
-local function scale_tag(scale)
-  return string.format("%.2f", tonumber(scale) or 1.5):gsub("%.", "_")
+local function scale_tag(scale, include_markup)
+  local tag = string.format("%.2f", tonumber(scale) or 1.5):gsub("%.", "_")
+  if include_markup then
+    tag = tag .. "_rev"
+  end
+  return tag
 end
 
 local function check_pages_exist(pages)
   if type(pages) ~= "table" or #pages == 0 then return false end
   for _, p in ipairs(pages) do
     local info = p.path and system.get_file_info(p.path)
-    if not info or info.type ~= "file" then
+    if not info or info.type ~= "file" or (info.size or 0) <= 0 then
       return false
     end
   end
   return true
 end
 
-local function run_win_helper(job, opts)
+--------------------------------------------------------------------------------
+-- Task Handles & Global FIFO Office COM Serial Queue
+--------------------------------------------------------------------------------
+local office_queue = {}
+local office_active = nil
+local office_current_concurrent = 0
+local office_max_concurrent = 0
+local office_jobs_completed = 0
+
+local function create_handle(kind)
+  local h = {
+    id = next_id(kind or "task"),
+    cancelled = false,
+    proc = nil,
+    owned_com_pid = nil,
+    on_cancel = nil,
+  }
+  function h:cancel()
+    if self.cancelled then return end
+    self.cancelled = true
+    if self.on_cancel then
+      pcall(self.on_cancel, self)
+    end
+    if self.proc then
+      pcall(self.proc.kill, self.proc)
+    end
+  end
+  return h
+end
+
+local function remove_from_office_queue(handle)
+  for i, item in ipairs(office_queue) do
+    if item.handle == handle then
+      table.remove(office_queue, i)
+      return true
+    end
+  end
+  return false
+end
+
+local function acquire_office_slot(handle, on_progress)
+  if handle and handle.cancelled then
+    return false, "cancelled"
+  end
+  local entry = { handle = handle }
+  office_queue[#office_queue + 1] = entry
+  local prev_pos = nil
+
+  while true do
+    if handle and handle.cancelled then
+      remove_from_office_queue(handle)
+      return false, "cancelled"
+    end
+    if office_active == nil and office_queue[1] == entry then
+      table.remove(office_queue, 1)
+      office_active = handle
+      office_current_concurrent = office_current_concurrent + 1
+      if office_current_concurrent > office_max_concurrent then
+        office_max_concurrent = office_current_concurrent
+      end
+      return true
+    end
+    local pos = 0
+    for i, item in ipairs(office_queue) do
+      if item == entry then
+        pos = i
+        break
+      end
+    end
+    if on_progress and pos ~= prev_pos then
+      prev_pos = pos
+      pcall(on_progress, {
+        event = "stage",
+        stage = "queued",
+        indeterminate = true,
+        queue_pos = pos,
+      })
+    end
+    coroutine.yield(0.03)
+  end
+end
+
+local function release_office_slot(handle)
+  if office_active == handle then
+    office_active = nil
+    office_current_concurrent = math.max(0, office_current_concurrent - 1)
+    office_jobs_completed = office_jobs_completed + 1
+  else
+    remove_from_office_queue(handle)
+  end
+end
+
+---Expose Office serial queue telemetry for diagnostics and verification tests.
+function backend.get_office_queue_stats()
+  return {
+    active = office_active ~= nil,
+    queued = #office_queue,
+    current_concurrent = office_current_concurrent,
+    max_observed_concurrent = office_max_concurrent,
+    jobs_completed = office_jobs_completed,
+  }
+end
+
+local function kill_owned_com_pid(pid)
+  if PLATFORM ~= "Windows" or type(pid) ~= "number" or pid <= 0 then
+    return
+  end
+  coroutine.yield(0.3)
+  pcall(process.start, {
+    "taskkill", "/PID", tostring(math.floor(pid)), "/F", "/T"
+  }, {
+    stdin = process.REDIRECT_DISCARD,
+    stdout = process.REDIRECT_DISCARD,
+    stderr = process.REDIRECT_DISCARD,
+  })
+end
+
+--------------------------------------------------------------------------------
+-- One-shot PowerShell Helper Execution with Cancellation & Timeouts
+--------------------------------------------------------------------------------
+local function run_win_helper(job, opts, handle)
   opts = opts or {}
-  local job_dir = common.dirname(job.result_file) or CACHE_ROOT
+  if handle and handle.cancelled then
+    return nil, "cancelled"
+  end
+
+  local jid = handle and handle.id or next_id("job")
+  local job_dir = (opts.job_dir) or CACHE_ROOT .. PATHSEP .. "_jobs"
   common.mkdirp(job_dir)
-  local job_file = job_dir .. PATHSEP .. "job.json"
-  local ok_w, werr = write_json(job_file, job)
+  local job_file = job_dir .. PATHSEP .. jid .. "_job.json"
+  local result_file = job_dir .. PATHSEP .. jid .. "_result.json"
+  job.result_file = result_file
+
+  local ok_w, werr = write_json_atomic(job_file, job)
   if not ok_w then
     return nil, "failed to write job file: " .. tostring(werr)
   end
-  pcall(os.remove, job.result_file)
+  pcall(os.remove, result_file)
 
   local cmd = {
     "powershell.exe",
@@ -106,48 +300,453 @@ local function run_win_helper(job, opts)
     "-File", HELPER_PS1,
     "-JobFile", job_file,
   }
-  local proc, err = process.start(cmd)
+  local proc, err = process.start(cmd, {
+    stdin = process.REDIRECT_PIPE,
+    stdout = process.REDIRECT_PIPE,
+    stderr = process.REDIRECT_PIPE,
+  })
   if not proc then
+    pcall(os.remove, job_file)
     return nil, err or "failed to spawn powershell.exe"
+  end
+  if handle then
+    handle.proc = proc
   end
   if proc.stdin then pcall(proc.stdin.close, proc.stdin) end
 
   local timeout_sec = (opts.timeout_ms or 120000) / 1000
+  local deadline = system.get_time() + timeout_sec
   local final_res = nil
+  local timed_out = false
+  local was_cancelled = false
+
   if proc.stdout then
     while true do
-      local ok_r, line = pcall(proc.stdout.read, proc.stdout, "line", { timeout = timeout_sec, scan = 0.02 })
-      if not ok_r then
-        return nil, "helper read timeout or error: " .. tostring(line)
+      if handle and handle.cancelled then
+        was_cancelled = true
+        break
       end
-      if not line then break end
-      line = line:gsub("[\r\n]+$", "")
-      if line ~= "" then
-        local ok_j, msg = pcall(json.decode, line)
-        if ok_j and type(msg) == "table" then
-          if msg.event == "done" or msg.ok ~= nil then
-            final_res = msg
-          elseif msg.event == "page" then
-            if opts.on_page then pcall(opts.on_page, msg) end
-            if opts.on_progress then pcall(opts.on_progress, msg) end
-          elseif msg.event == "stage" then
-            if opts.on_progress then pcall(opts.on_progress, msg) end
+      local remaining = deadline - system.get_time()
+      if remaining <= 0 then
+        timed_out = true
+        break
+      end
+      local slice = math.min(0.25, remaining)
+      local ok_r, line = pcall(proc.stdout.read, proc.stdout, "line", { timeout = slice, scan = 0.02 })
+      if not ok_r then
+        if type(line) == "string" and line:find("timeout expired", 1, true) then
+          -- Recheck cancellation and total deadline on next iteration
+        else
+          if handle then handle.proc = nil end
+          pcall(proc.kill, proc)
+          pcall(proc.wait, proc, 500)
+          pcall(os.remove, job_file)
+          pcall(os.remove, result_file)
+          return nil, "helper read error: " .. tostring(line)
+        end
+      elseif not line then
+        break
+      else
+        line = line:gsub("[\r\n]+$", "")
+        if line ~= "" then
+          local ok_j, msg = pcall(json.decode, line)
+          if ok_j and type(msg) == "table" then
+            if type(msg.owned_com_pid) == "number" and msg.owned_com_pid > 0 and handle then
+              handle.owned_com_pid = msg.owned_com_pid
+            end
+            if msg.event == "done" or msg.ok ~= nil then
+              final_res = msg
+            elseif msg.event == "page" then
+              if opts.on_page and not (handle and handle.cancelled) then pcall(opts.on_page, msg) end
+              if opts.on_progress and not (handle and handle.cancelled) then pcall(opts.on_progress, msg) end
+            elseif msg.event == "stage" then
+              if opts.on_progress and not (handle and handle.cancelled) then pcall(opts.on_progress, msg) end
+            end
           end
         end
       end
     end
   end
 
+  if was_cancelled or timed_out or (handle and handle.cancelled) then
+    pcall(proc.kill, proc)
+    pcall(proc.wait, proc, 1000)
+    if handle then
+      handle.proc = nil
+      if handle.owned_com_pid then
+        kill_owned_com_pid(handle.owned_com_pid)
+      end
+    end
+    pcall(os.remove, job_file)
+    pcall(os.remove, result_file)
+    if was_cancelled or (handle and handle.cancelled) then
+      return nil, "cancelled"
+    end
+    return nil, string.format("Exact Layout helper timed out after %.1fs", timeout_sec)
+  end
+
   local rc = proc:wait(15000)
-  local res = final_res or read_json(job.result_file)
+  if handle then handle.proc = nil end
+  local res = final_res or read_json(result_file)
+  local stderr_txt = ""
+  if not res and proc.stderr then
+    stderr_txt = proc.stderr:read("all") or ""
+  end
+  pcall(os.remove, job_file)
+  pcall(os.remove, result_file)
+
   if not res then
-    local stderr = proc.stderr and proc.stderr:read("all") or ""
-    return nil, string.format("helper failed (exit=%s): %s", tostring(rc), stderr)
+    return nil, string.format("helper failed (exit=%s): %s", tostring(rc), stderr_txt)
   end
   if not res.ok then
     return res, res.error or "conversion failed"
   end
   return res
+end
+
+--------------------------------------------------------------------------------
+-- V3 Persistent Idle-Timeout WinRT PDF Render Worker (Windows)
+--------------------------------------------------------------------------------
+local pdf_worker = {
+  proc = nil,
+  pid = nil,
+  ready = false,
+  busy = false,
+  last_used = 0,
+  queue = {},
+  requests_served = 0,
+  respawns = 0,
+  unexpected_exit = false,
+  watchdog_started = false,
+}
+local worker_pump_running = false
+
+local function kill_worker_proc()
+  local proc = pdf_worker.proc
+  pdf_worker.proc = nil
+  pdf_worker.pid = nil
+  pdf_worker.ready = false
+  if proc then
+    pcall(proc.kill, proc)
+    pcall(proc.wait, proc, 500)
+  end
+end
+
+function backend.get_worker_stats()
+  local alive = pdf_worker.proc ~= nil and pdf_worker.ready == true and pcall(function() return pdf_worker.proc:running() end) and pdf_worker.proc:running() == true
+  return {
+    running = alive,
+    pid = pdf_worker.pid,
+    busy = pdf_worker.busy == true,
+    queued = #pdf_worker.queue,
+    requests_served = pdf_worker.requests_served or 0,
+    respawns = pdf_worker.respawns or 0,
+  }
+end
+
+function backend.shutdown_worker()
+  local pending = pdf_worker.queue
+  pdf_worker.queue = {}
+  for _, item in ipairs(pending) do
+    if item.handle then item.handle.cancelled = true end
+    if item.callback then pcall(item.callback, nil, "cancelled") end
+  end
+
+  local proc = pdf_worker.proc
+  pdf_worker.proc = nil
+  pdf_worker.pid = nil
+  pdf_worker.ready = false
+  pdf_worker.busy = false
+  if proc then
+    if proc.stdin then
+      pcall(proc.stdin.write, proc.stdin, '{"id":"shutdown","cmd":"shutdown"}\n')
+      pcall(proc.stdin.close, proc.stdin)
+    end
+    local rc = proc:wait(700)
+    if rc == nil then
+      pcall(proc.kill, proc)
+      pcall(proc.wait, proc, 400)
+    end
+  end
+end
+
+local function start_worker_watchdog()
+  if pdf_worker.watchdog_started then return end
+  pdf_worker.watchdog_started = true
+  core.add_thread(function()
+    while pdf_worker.proc ~= nil do
+      coroutine.yield(5)
+      if pdf_worker.proc == nil then break end
+      if not pdf_worker.proc:running() then
+        pdf_worker.unexpected_exit = true
+        kill_worker_proc()
+        break
+      end
+      if not pdf_worker.busy and #pdf_worker.queue == 0
+         and (system.get_time() - (pdf_worker.last_used or 0)) >= WORKER_IDLE_TIMEOUT_SEC
+      then
+        backend.shutdown_worker()
+        break
+      end
+    end
+    pdf_worker.watchdog_started = false
+  end)
+end
+
+local function ensure_pdf_worker()
+  if PLATFORM ~= "Windows" then
+    return false, "worker only available on Windows"
+  end
+  if pdf_worker.proc and pdf_worker.ready and pdf_worker.proc:running() then
+    return true
+  end
+  if pdf_worker.proc ~= nil then
+    pdf_worker.unexpected_exit = true
+  end
+  kill_worker_proc()
+
+  local proc, err = process.start({
+    "powershell.exe",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy", "Bypass",
+    "-File", WIN_PDF_WORKER_PS1,
+  }, {
+    stdin = process.REDIRECT_PIPE,
+    stdout = process.REDIRECT_PIPE,
+    stderr = process.REDIRECT_PIPE,
+  })
+  if not proc then
+    return false, err or "failed to spawn win_pdf_worker.ps1"
+  end
+
+  local deadline = system.get_time() + 12
+  while system.get_time() < deadline do
+    local remaining = deadline - system.get_time()
+    local ok_r, line = pcall(proc.stdout.read, proc.stdout, "line", { timeout = math.min(0.25, math.max(0.05, remaining)), scan = 0.02 })
+    if not ok_r then
+      if not (type(line) == "string" and line:find("timeout expired", 1, true)) then
+        local stderr_txt = proc.stderr and proc.stderr:read("all") or ""
+        pcall(proc.kill, proc)
+        pcall(proc.wait, proc, 400)
+        return false, "worker startup read error: " .. tostring(line) .. " " .. stderr_txt
+      end
+    elseif not line then
+      local stderr_txt = proc.stderr and proc.stderr:read("all") or ""
+      pcall(proc.kill, proc)
+      pcall(proc.wait, proc, 400)
+      return false, "worker exited during startup: " .. stderr_txt
+    else
+      line = line:gsub("[\r\n]+$", "")
+      if line ~= "" then
+        local ok_j, msg = pcall(json.decode, line)
+        if ok_j and type(msg) == "table" and msg.event == "ready" then
+          if pdf_worker.unexpected_exit then
+            pdf_worker.respawns = (pdf_worker.respawns or 0) + 1
+            pdf_worker.unexpected_exit = false
+          end
+          pdf_worker.proc = proc
+          pdf_worker.pid = msg.worker_pid
+          pdf_worker.ready = true
+          pdf_worker.last_used = system.get_time()
+          start_worker_watchdog()
+          return true
+        end
+      end
+    end
+  end
+
+  pcall(proc.kill, proc)
+  pcall(proc.wait, proc, 400)
+  return false, "win_pdf_worker startup timed out"
+end
+
+local function worker_send_and_await(payload, on_page, handle, timeout_ms)
+  local proc = pdf_worker.proc
+  if not proc or not proc:running() or not proc.stdin or not proc.stdout then
+    return nil, "worker_died"
+  end
+
+  local ok_w, wbytes = pcall(proc.stdin.write, proc.stdin, json.encode(payload) .. "\n")
+  if not ok_w or not wbytes then
+    return nil, "worker_died"
+  end
+
+  local deadline = system.get_time() + ((timeout_ms or 60000) / 1000)
+  local cancel_deadline = nil
+
+  while true do
+    local now = system.get_time()
+    if handle and handle.cancelled then
+      cancel_deadline = cancel_deadline or math.min(deadline, now + 1.2)
+      if now >= cancel_deadline then
+        return nil, "worker_timeout"
+      end
+    elseif now >= deadline then
+      return nil, "worker_timeout"
+    end
+
+    local active_limit = cancel_deadline or deadline
+    local slice = math.min(0.15, math.max(0.02, active_limit - now))
+    local ok_r, line = pcall(proc.stdout.read, proc.stdout, "line", { timeout = slice, scan = 0.01 })
+    if not ok_r then
+      if not (type(line) == "string" and line:find("timeout expired", 1, true)) then
+        return nil, "worker_died"
+      end
+    elseif not line then
+      return nil, "worker_died"
+    else
+      line = line:gsub("[\r\n]+$", "")
+      if line ~= "" then
+        local ok_j, msg = pcall(json.decode, line)
+        if ok_j and type(msg) == "table" and (msg.id == nil or msg.id == payload.id) then
+          if msg.event == "page" then
+            if on_page and not (handle and handle.cancelled) then
+              pcall(on_page, msg)
+            end
+          elseif msg.event == "done" then
+            if handle and handle.cancelled then
+              return nil, "cancelled"
+            end
+            if not msg.ok then
+              return msg, msg.error or "worker command failed"
+            end
+            return msg, nil
+          end
+        end
+      end
+    end
+  end
+end
+
+local function start_worker_pump()
+  if worker_pump_running then return end
+  worker_pump_running = true
+  core.add_thread(function()
+    while #pdf_worker.queue > 0 do
+      local req = table.remove(pdf_worker.queue, 1)
+      if req.handle and req.handle.cancelled then
+        if req.callback then pcall(req.callback, nil, "cancelled") end
+      else
+        pdf_worker.busy = true
+        local attempt = 0
+        local final_res, final_err
+        while attempt < 2 do
+          attempt = attempt + 1
+          local ok_w, werr = ensure_pdf_worker()
+          if not ok_w then
+            final_err = werr or "worker_start_failed"
+            break
+          end
+          local res, err = worker_send_and_await(req.payload, req.on_page, req.handle, req.timeout_ms)
+          if err == "cancelled" then
+            final_err = "cancelled"
+            break
+          elseif err == "worker_died" or err == "worker_timeout" then
+            pdf_worker.unexpected_exit = true
+            kill_worker_proc()
+            final_err = err
+          else
+            final_res, final_err = res, err
+            break
+          end
+        end
+        pdf_worker.last_used = system.get_time()
+        pdf_worker.busy = false
+        if req.handle and req.handle.cancelled then
+          if req.callback then pcall(req.callback, nil, "cancelled") end
+        elseif final_res and final_res.ok then
+          pdf_worker.requests_served = (pdf_worker.requests_served or 0) + 1
+          if req.callback then pcall(req.callback, final_res, nil) end
+        else
+          if req.callback then pcall(req.callback, nil, final_err or "worker request failed") end
+        end
+      end
+    end
+    worker_pump_running = false
+  end)
+end
+
+local function enqueue_worker_request(payload, opts, handle, callback)
+  opts = opts or {}
+  payload.id = payload.id or next_id("wreq")
+  local priority = opts.priority or "high"
+  local coalesce_key = opts.coalesce_key
+
+  if coalesce_key and coalesce_key ~= "" then
+    for i = #pdf_worker.queue, 1, -1 do
+      local q = pdf_worker.queue[i]
+      if q.coalesce_key == coalesce_key then
+        table.remove(pdf_worker.queue, i)
+        if q.handle then q.handle.cancelled = true end
+        if q.callback then pcall(q.callback, nil, "cancelled") end
+      end
+    end
+  end
+
+  local item = {
+    payload = payload,
+    priority = priority,
+    coalesce_key = coalesce_key,
+    on_page = opts.on_page,
+    timeout_ms = opts.timeout_ms,
+    handle = handle,
+    callback = callback,
+  }
+
+  if handle then
+    local prev_cancel = handle.on_cancel
+    handle.on_cancel = function(h)
+      for i = #pdf_worker.queue, 1, -1 do
+        if pdf_worker.queue[i].handle == h then
+          local dropped = table.remove(pdf_worker.queue, i)
+          if dropped.callback then pcall(dropped.callback, nil, "cancelled") end
+        end
+      end
+      if prev_cancel then pcall(prev_cancel, h) end
+    end
+  end
+
+  if priority == "high" then
+    local insert_idx = #pdf_worker.queue + 1
+    for i, q in ipairs(pdf_worker.queue) do
+      if q.priority ~= "high" then
+        insert_idx = i
+        break
+      end
+    end
+    table.insert(pdf_worker.queue, insert_idx, item)
+  else
+    pdf_worker.queue[#pdf_worker.queue + 1] = item
+  end
+
+  start_worker_pump()
+end
+
+local function wait_proc_cancellable(proc, timeout_ms, handle)
+  if not proc then return nil, "no process" end
+  if handle then handle.proc = proc end
+  local start = system.get_time()
+  local timeout_sec = (timeout_ms or 120000) / 1000
+  while true do
+    if handle and handle.cancelled then
+      pcall(proc.kill, proc)
+      pcall(proc.wait, proc, 500)
+      if handle then handle.proc = nil end
+      return nil, "cancelled"
+    end
+    local rc = proc:wait(100)
+    if rc ~= nil then
+      if handle then handle.proc = nil end
+      return rc
+    end
+    if system.get_time() - start >= timeout_sec then
+      pcall(proc.kill, proc)
+      pcall(proc.wait, proc, 500)
+      if handle then handle.proc = nil end
+      return nil, "timeout"
+    end
+  end
 end
 
 local function find_unix_converter(pref)
@@ -163,7 +762,7 @@ local function find_unix_converter(pref)
   return nil
 end
 
-local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, opts)
+local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, opts, handle)
   opts = opts or {}
   common.mkdirp(pages_dir)
   local pdf_path = is_pdf and path or out_pdf
@@ -178,35 +777,54 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, op
     if not soffice then
       return nil, "LibreOffice (soffice) is required for Exact Layout mode on this OS."
     end
-    local tmp_out = common.dirname(out_pdf)
+    local tmp_out = common.dirname(out_pdf) .. PATHSEP .. "lo_" .. next_id("u")
     common.mkdirp(tmp_out)
     local p, err = process.start({
       soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", tmp_out, path
     })
-    if not p then return nil, err end
-    if p:wait(120000) ~= 0 then
-      return nil, "LibreOffice PDF conversion failed."
+    if not p then
+      rm_rf(tmp_out)
+      return nil, err
     end
-    local produced = tmp_out .. PATHSEP .. common.basename(path):gsub("%.[^.]+$", "") .. ".pdf"
-    if produced ~= out_pdf and system.get_file_info(produced) then
-      os.remove(out_pdf)
-      os.rename(produced, out_pdf)
+    local rc, werr = wait_proc_cancellable(p, 120000, handle)
+    if rc ~= 0 then
+      rm_rf(tmp_out)
+      return nil, werr == "cancelled" and "cancelled" or "LibreOffice PDF conversion failed."
     end
+    local produced
+    for _, name in ipairs(system.list_dir(tmp_out) or {}) do
+      if name:lower():match("%.pdf$") then
+        produced = tmp_out .. PATHSEP .. name
+        break
+      end
+    end
+    if not produced then
+      rm_rf(tmp_out)
+      return nil, "LibreOffice produced no PDF file."
+    end
+    pcall(os.remove, out_pdf)
+    os.rename(produced, out_pdf)
+    rm_rf(tmp_out)
     used_backend = "libreoffice"
     if opts.on_progress then
       pcall(opts.on_progress, { event = "stage", stage = "pdf_ready", percent = 55 })
     end
   end
 
+  if handle and handle.cancelled then return nil, "cancelled" end
+
   local dpi = tostring(math.floor(96 * (tonumber(scale) or 1.5)))
   local p_ppm = process.start({
     "pdftoppm", "-png", "-r", dpi, pdf_path, pages_dir .. PATHSEP .. "page"
   })
-  if not p_ppm or p_ppm:wait(120000) ~= 0 then
+  local rc_ppm = p_ppm and wait_proc_cancellable(p_ppm, 120000, handle)
+  if rc_ppm ~= 0 then
+    if handle and handle.cancelled then return nil, "cancelled" end
     local p_mu = process.start({
       "mutool", "draw", "-F", "png", "-r", dpi, "-o", pages_dir .. PATHSEP .. "page_%d.png", pdf_path
     })
-    if not p_mu or p_mu:wait(120000) ~= 0 then
+    local rc_mu = p_mu and wait_proc_cancellable(p_mu, 120000, handle)
+    if rc_mu ~= 0 then
       return nil, "Install poppler-utils (pdftoppm) or mupdf-tools (mutool) to render Exact Layout pages."
     end
   end
@@ -229,76 +847,623 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, op
   }
 end
 
----Convert & render a document asynchronously inside a coroutine, using disk cache when unchanged.
+local function invalidate_rendered_png_dirs(doc_cache, rev_slot)
+  for _, name in ipairs(system.list_dir(doc_cache) or {}) do
+    local is_rev = name:match("_rev$") or name:match("_rev%.json$")
+    local match_slot = (rev_slot and is_rev) or (not rev_slot and not is_rev)
+    if match_slot and (name == "zoom_cache" or name == "zoom_cache_rev"
+       or name:match("^pages_") or name:match("^meta_.*%.json$"))
+    then
+      local full = doc_cache .. PATHSEP .. name
+      if name:match("%.json$") then
+        pcall(os.remove, full)
+      else
+        rm_rf(full)
+      end
+    end
+  end
+end
+
+local function ensure_dir_signature(dir_path, expected_sig)
+  common.mkdirp(dir_path)
+  if not expected_sig or expected_sig == "" then return end
+  local sig_path = dir_path .. PATHSEP .. ".doclens_sig"
+  local fh = io.open(sig_path, "rb")
+  local existing = fh and fh:read("*a")
+  if fh then fh:close() end
+  if existing ~= expected_sig then
+    for _, name in ipairs(system.list_dir(dir_path) or {}) do
+      if name:lower():match("%.png$") then
+        pcall(os.remove, dir_path .. PATHSEP .. name)
+      end
+    end
+    atomic_write_file(sig_path, expected_sig)
+  end
+end
+
+local function is_valid_pdf_meta(meta, expected_sig, pdf_file, expected_markup)
+  if type(meta) ~= "table" or meta.ready ~= true then return false end
+  if meta.schema_version ~= backend.CACHE_SCHEMA_VERSION then return false end
+  if meta.signature ~= expected_sig then return false end
+  if (meta.include_markup == true) ~= (expected_markup == true) then return false end
+  if type(meta.page_count) ~= "number" or meta.page_count <= 0 then return false end
+  if type(meta.page_sizes) ~= "table" or #meta.page_sizes ~= meta.page_count then return false end
+  local pinfo = pdf_file and system.get_file_info(pdf_file)
+  if not pinfo or pinfo.type ~= "file" or (pinfo.size or 0) <= 0 then return false end
+  return true
+end
+
+local function unix_inspect_pdf_sizes(pdf_path, handle)
+  local p = process.start({ "pdfinfo", "-f", "1", "-l", "10000", pdf_path })
+  if not p then return nil end
+  local rc = wait_proc_cancellable(p, 30000, handle)
+  if rc ~= 0 or not p.stdout then return nil end
+  local out = p.stdout:read("all") or ""
+  local page_sizes = {}
+  local cur_page = 0
+  for line in out:gmatch("[^\r\n]+") do
+    local pnum, w, h = line:match("^Page%s+(%d+)%s+size:%s*([%d.]+)%s+x%s+([%d.]+)")
+    if pnum and w and h then
+      page_sizes[tonumber(pnum)] = { page = tonumber(pnum), w = tonumber(w), h = tonumber(h) }
+    else
+      local np = line:match("^Pages:%s*(%d+)")
+      if np then cur_page = tonumber(np) or 0 end
+      local sw, sh = line:match("^Page%s+size:%s*([%d.]+)%s+x%s+([%d.]+)")
+      if sw and sh and #page_sizes == 0 and cur_page == 1 then
+        page_sizes[1] = { page = 1, w = tonumber(sw), h = tonumber(sh) }
+      end
+    end
+  end
+  if #page_sizes > 0 then
+    return {
+      ok = true,
+      backend = "pdf_native",
+      pdf_path = pdf_path,
+      page_count = #page_sizes,
+      page_sizes = page_sizes,
+    }
+  end
+  return nil
+end
+
+---Stage 1 of V2 Exact Layout: resolve or export PDF, then inspect page count and
+---exact page dimensions (lightweight, zero bitmap rasterization) so the view can
+---build non-jumping placeholders for arbitrarily long documents.
 ---@param path string
----@param opts? { scale?: number, backend?: string, force?: boolean, on_progress?: fun(ev:table), on_page?: fun(ev:table) }
----@param callback fun(result?: table, err?: string)
-function backend.prepare_exact(path, opts, callback)
+---@param opts? { backend?: string, force?: boolean, include_markup?: boolean, on_progress?: fun(ev:table), timeout_ms?: integer }
+---@param callback fun(meta?: table, err?: string)
+---@return table handle
+function backend.prepare_pdf(path, opts, callback)
   opts = opts or {}
-  local sig = file_signature(path)
+  local handle = create_handle("prepare_pdf")
+  local sig = backend.file_fingerprint(path)
   if not sig then
     callback(nil, "File does not exist: " .. tostring(path))
-    return
+    return handle
+  end
+
+  local pref = opts.backend or "auto"
+  local ext = (path:match("%.([^.]+)$") or ""):lower()
+  local is_pdf = (ext == "pdf")
+  local include_markup = (opts.include_markup == true) and not is_pdf
+
+  local doc_cache = backend.cache_dir_for(path)
+  local pdf_meta_file = doc_cache .. PATHSEP .. (include_markup and "pdf_meta_rev.json" or "pdf_meta.json")
+  local out_pdf = is_pdf and path or (doc_cache .. PATHSEP .. (include_markup and "exact_rev.pdf" or "exact.pdf"))
+
+  if not opts.force then
+    local cached = read_json(pdf_meta_file)
+    if is_valid_pdf_meta(cached, sig, out_pdf, include_markup) then
+      cached.cache_hit = true
+      if opts.on_progress then
+        pcall(opts.on_progress, {
+          event = "stage",
+          stage = "cache_hit",
+          percent = 100,
+          page_count = cached.page_count,
+          pdf_path = out_pdf,
+          backend = cached.backend,
+        })
+      end
+      callback(cached)
+      return handle
+    end
+  end
+
+  core.add_thread(function()
+    local res, err
+    invalidate_rendered_png_dirs(doc_cache, include_markup)
+
+    if PLATFORM == "Windows" then
+      if is_pdf then
+        if opts.on_progress then
+          pcall(opts.on_progress, { event = "stage", stage = "inspecting_pdf", indeterminate = true })
+        end
+        local done_w, w_res, w_err = false, nil, nil
+        enqueue_worker_request({
+          cmd = "inspect_pdf",
+          pdf_path = path,
+        }, {
+          priority = "high",
+          timeout_ms = opts.timeout_ms,
+        }, handle, function(r, e)
+          w_res, w_err = r, e
+          done_w = true
+        end)
+        while not done_w do
+          if handle.cancelled then return end
+          coroutine.yield(0.01)
+        end
+        if handle.cancelled then return end
+        if w_res and w_res.ok then
+          res, err = w_res, nil
+        else
+          -- Automatic fallback to one-shot win_render.ps1 if persistent worker failed
+          res, err = run_win_helper({
+            action = "inspect_pdf",
+            input_path = path,
+          }, {
+            job_dir = doc_cache,
+            timeout_ms = opts.timeout_ms,
+            on_progress = opts.on_progress,
+          }, handle)
+        end
+      else
+        -- If the persistent worker is holding this exact PDF open, ask it to release first
+        if pdf_worker.proc and pdf_worker.ready then
+          local rel_done = false
+          enqueue_worker_request({
+            cmd = "close_pdf",
+            pdf_path = out_pdf,
+          }, {
+            priority = "high",
+            timeout_ms = 5000,
+          }, nil, function() rel_done = true end)
+          local rel_deadline = system.get_time() + 3
+          while not rel_done and system.get_time() < rel_deadline do
+            if handle.cancelled then return end
+            coroutine.yield(0.01)
+          end
+        end
+
+        local acquired, qerr = acquire_office_slot(handle, opts.on_progress)
+        if not acquired then
+          if not handle.cancelled then callback(nil, qerr or "cancelled") end
+          return
+        end
+        local ok_call, r_res, r_err = pcall(run_win_helper, {
+          action = "export_pdf",
+          input_path = path,
+          out_pdf = out_pdf,
+          backend = pref,
+          include_markup = include_markup,
+        }, {
+          job_dir = doc_cache,
+          timeout_ms = opts.timeout_ms,
+          on_progress = opts.on_progress,
+        }, handle)
+        release_office_slot(handle)
+        if not ok_call then
+          err = tostring(r_res)
+        else
+          res, err = r_res, r_err
+        end
+      end
+    else
+      if not is_pdf then
+        local soffice = find_unix_converter(pref or "auto")
+        if not soffice then
+          callback(nil, "LibreOffice (soffice) is required for Exact Layout mode on this OS.")
+          return
+        end
+        local acquired, qerr = acquire_office_slot(handle, opts.on_progress)
+        if not acquired then
+          if not handle.cancelled then callback(nil, qerr or "cancelled") end
+          return
+        end
+        local tmp_out = doc_cache .. PATHSEP .. "lo_" .. next_id("u")
+        common.mkdirp(tmp_out)
+        if opts.on_progress then
+          pcall(opts.on_progress, { event = "stage", stage = "exporting_pdf", indeterminate = true })
+        end
+        local p, perr = process.start({
+          soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", tmp_out, path
+        })
+        local rc = p and wait_proc_cancellable(p, 120000, handle)
+        release_office_slot(handle)
+        if handle.cancelled then
+          rm_rf(tmp_out)
+          return
+        end
+        if rc == 0 then
+          local produced
+          for _, name in ipairs(system.list_dir(tmp_out) or {}) do
+            if name:lower():match("%.pdf$") then
+              produced = tmp_out .. PATHSEP .. name
+              break
+            end
+          end
+          if produced then
+            pcall(os.remove, out_pdf)
+            os.rename(produced, out_pdf)
+          end
+        end
+        rm_rf(tmp_out)
+        if not system.get_file_info(out_pdf) then
+          callback(nil, perr or "LibreOffice PDF conversion failed.")
+          return
+        end
+      end
+      res = unix_inspect_pdf_sizes(out_pdf, handle)
+      if not res then
+        err = "Failed to inspect PDF page dimensions (install poppler-utils / pdfinfo)."
+      end
+      if not is_pdf and res then res.backend = "libreoffice" end
+    end
+
+    if handle.cancelled then return end
+    if res and res.ok and type(res.page_sizes) == "table" and #res.page_sizes > 0 then
+      local meta = {
+        ready = true,
+        schema_version = backend.CACHE_SCHEMA_VERSION,
+        signature = sig,
+        backend = res.backend or (is_pdf and "pdf_native" or pref),
+        export_mode = res.export_mode,
+        include_markup = include_markup,
+        pdf_path = out_pdf,
+        page_count = res.page_count or #res.page_sizes,
+        page_sizes = res.page_sizes,
+        word_ms = res.word_ms,
+        open_ms = res.open_ms,
+        export_ms = res.export_ms,
+        anchors_ms = res.anchors_ms,
+        anchors = (type(res.anchors) == "table") and res.anchors or nil,
+        load_ms = res.load_ms,
+        inspect_ms = res.inspect_ms,
+      }
+      write_json_atomic(pdf_meta_file, meta)
+      callback(meta)
+    else
+      callback(nil, err or (res and res.error) or "Exact Layout PDF preparation failed")
+    end
+  end)
+
+  return handle
+end
+
+---Stage 2 of V2 Exact Layout: rasterize only the requested page numbers at base
+---scale (`target_width == 0`) or crisp HD pixel width (`target_width > 0`), serving
+---any already-cached PNGs on disk immediately without launching a backend process.
+---@param pdf_path string
+---@param doc_path string
+---@param opts { pages: integer[], scale?: number, target_width?: number, include_markup?: boolean, signature?: string, force?: boolean, priority?: string, coalesce_key?: string, timeout_ms?: integer, on_page?: fun(ev:table) }
+---@param callback fun(result?: table, err?: string)
+---@return table handle
+function backend.render_pages(pdf_path, doc_path, opts, callback)
+  opts = opts or {}
+  local handle = create_handle("render_pages")
+  local req_pages = opts.pages
+  if type(pdf_path) ~= "string" or type(req_pages) ~= "table" or #req_pages == 0 then
+    callback(nil, "Invalid arguments for render_pages")
+    return handle
+  end
+  local pinfo = system.get_file_info(pdf_path)
+  if not pinfo or pinfo.type ~= "file" then
+    callback(nil, "PDF not found: " .. tostring(pdf_path))
+    return handle
+  end
+
+  local ext = ((doc_path or pdf_path):match("%.([^.]+)$") or ""):lower()
+  local use_rev_slot = (opts.include_markup == true) and (ext ~= "pdf")
+  local scale = tonumber(opts.scale) or 1.5
+  local tw = tonumber(opts.target_width) or 0
+  local is_zoom = tw > 0
+  local q_w = is_zoom and math.min(3200, math.max(400, math.floor((tw + 99) / 100) * 100)) or 0
+
+  local doc_cache = backend.cache_dir_for(doc_path or pdf_path)
+  local pages_dir
+  if is_zoom then
+    pages_dir = doc_cache .. PATHSEP .. (use_rev_slot and "zoom_cache_rev" or "zoom_cache")
+  else
+    pages_dir = doc_cache .. PATHSEP .. "pages_" .. scale_tag(scale, use_rev_slot)
+  end
+
+  ensure_dir_signature(pages_dir, opts.signature)
+
+  local seen, unique_pages = {}, {}
+  for _, pnum in ipairs(req_pages) do
+    local n = tonumber(pnum)
+    if n and n >= 1 and not seen[n] then
+      seen[n] = true
+      unique_pages[#unique_pages + 1] = n
+    end
+  end
+  if #unique_pages == 0 then
+    callback({ ok = true, cache_hit = true, pages = {} })
+    return handle
+  end
+
+  local cached_hits = {}
+  local missing_pages = {}
+  for _, pnum in ipairs(unique_pages) do
+    local fname = is_zoom
+      and string.format("zoom_p%d_w%d.png", pnum, q_w)
+      or string.format("page_%d.png", pnum)
+    local ppath = pages_dir .. PATHSEP .. fname
+    local fi = not opts.force and system.get_file_info(ppath)
+    if fi and fi.type == "file" and (fi.size or 0) > 0 then
+      local hit = { page = pnum, path = ppath, width = q_w > 0 and q_w or nil, cache_hit = true }
+      cached_hits[#cached_hits + 1] = hit
+      if opts.on_page then pcall(opts.on_page, hit) end
+    else
+      missing_pages[#missing_pages + 1] = pnum
+    end
+  end
+
+  if #missing_pages == 0 then
+    callback({ ok = true, cache_hit = true, pages = cached_hits })
+    return handle
+  end
+
+  core.add_thread(function()
+    if handle.cancelled then return end
+    if PLATFORM == "Windows" then
+      local done_w, w_res, w_err = false, nil, nil
+      enqueue_worker_request({
+        cmd = "render_pages",
+        pdf_path = pdf_path,
+        pages_dir = pages_dir,
+        pages = missing_pages,
+        scale = scale,
+        target_width = q_w,
+      }, {
+        priority = opts.priority or "high",
+        coalesce_key = opts.coalesce_key,
+        timeout_ms = opts.timeout_ms,
+        on_page = opts.on_page,
+      }, handle, function(r, e)
+        w_res, w_err = r, e
+        done_w = true
+      end)
+      while not done_w do
+        if handle.cancelled then return end
+        coroutine.yield(0.01)
+      end
+      if handle.cancelled then return end
+
+      local res, err = w_res, w_err
+      if not (res and res.ok) and err ~= "cancelled" then
+        -- Fallback to one-shot helper if persistent worker could not serve request
+        res, err = run_win_helper({
+          action = "render_pages",
+          input_path = pdf_path,
+          pages_dir = pages_dir,
+          pages = missing_pages,
+          scale = scale,
+          target_width = q_w,
+        }, {
+          job_dir = pages_dir,
+          timeout_ms = opts.timeout_ms,
+          on_page = opts.on_page,
+        }, handle)
+      end
+      if handle.cancelled then return end
+      if res and res.ok then
+        for _, item in ipairs(res.pages or {}) do
+          cached_hits[#cached_hits + 1] = item
+        end
+        callback({
+          ok = true,
+          pages = cached_hits,
+          load_ms = res.load_ms,
+          render_ms = res.render_ms,
+          worker_pid = res.worker_pid,
+        })
+      else
+        callback(nil, err or "PDF page rendering failed")
+      end
+    else
+      common.mkdirp(pages_dir)
+      local dpi = tostring(math.floor(96 * scale))
+      for _, pnum in ipairs(missing_pages) do
+        if handle.cancelled then return end
+        local fname = is_zoom
+          and string.format("zoom_p%d_w%d.png", pnum, q_w)
+          or string.format("page_%d.png", pnum)
+        local out_png = pages_dir .. PATHSEP .. fname
+        local stem = string.format("%s%stmp_%s_p%d", pages_dir, PATHSEP, handle.id, pnum)
+        local ps = tostring(pnum)
+        local ok_render = false
+        local ppm_args = is_zoom
+          and { "pdftoppm", "-png", "-singlefile", "-f", ps, "-l", ps, "-scale-to-x", tostring(q_w), "-scale-to-y", "-1", pdf_path, stem }
+          or  { "pdftoppm", "-png", "-singlefile", "-f", ps, "-l", ps, "-r", dpi, pdf_path, stem }
+        local p_ppm = process.start(ppm_args)
+        if p_ppm and wait_proc_cancellable(p_ppm, 60000, handle) == 0 and system.get_file_info(stem .. ".png") then
+          pcall(os.remove, out_png)
+          os.rename(stem .. ".png", out_png)
+          ok_render = true
+        else
+          pcall(os.remove, stem .. ".png")
+          local tmp_mu = out_png .. ".tmp_" .. handle.id
+          local mu_args = is_zoom
+            and { "mutool", "draw", "-F", "png", "-w", tostring(q_w), "-o", tmp_mu, pdf_path, ps }
+            or  { "mutool", "draw", "-F", "png", "-r", dpi, "-o", tmp_mu, pdf_path, ps }
+          local p_mu = process.start(mu_args)
+          if p_mu and wait_proc_cancellable(p_mu, 60000, handle) == 0 and system.get_file_info(tmp_mu) then
+            pcall(os.remove, out_png)
+            os.rename(tmp_mu, out_png)
+            ok_render = true
+          else
+            pcall(os.remove, tmp_mu)
+          end
+        end
+        if ok_render then
+          local ev = { page = pnum, path = out_png, width = q_w > 0 and q_w or nil }
+          cached_hits[#cached_hits + 1] = ev
+          if opts.on_page and not handle.cancelled then pcall(opts.on_page, ev) end
+        end
+      end
+      if handle.cancelled then return end
+      if #cached_hits > 0 then
+        callback({ ok = true, pages = cached_hits })
+      else
+        callback(nil, "Failed to render PDF pages")
+      end
+    end
+  end)
+
+  return handle
+end
+
+---Legacy full-document prepare wrapper kept for backward compatibility.
+---@param path string
+---@param opts? { scale?: number, backend?: string, force?: boolean, include_markup?: boolean, on_progress?: fun(ev:table), on_page?: fun(ev:table) }
+---@param callback fun(result?: table, err?: string)
+---@return table handle
+function backend.prepare_exact(path, opts, callback)
+  opts = opts or {}
+  local handle = create_handle("prepare_exact")
+  local sig = backend.file_fingerprint(path)
+  if not sig then
+    callback(nil, "File does not exist: " .. tostring(path))
+    return handle
   end
 
   local scale = tonumber(opts.scale) or 1.5
   local pref = opts.backend or "auto"
+  local include_markup = opts.include_markup == true
   local ext = (path:match("%.([^.]+)$") or ""):lower()
   local is_pdf = (ext == "pdf")
 
   local doc_cache = backend.cache_dir_for(path)
-  local stag = scale_tag(scale)
+  local stag = scale_tag(scale, include_markup and not is_pdf)
   local pages_dir = doc_cache .. PATHSEP .. "pages_" .. stag
   local meta_file = doc_cache .. PATHSEP .. "meta_" .. stag .. ".json"
-  local pdf_meta_file = doc_cache .. PATHSEP .. "pdf_meta.json"
-  local out_pdf = is_pdf and path or (doc_cache .. PATHSEP .. "exact.pdf")
+  local pdf_meta_file = doc_cache .. PATHSEP .. (include_markup and "pdf_meta_rev.json" or "pdf_meta.json")
+  local out_pdf = is_pdf and path or (doc_cache .. PATHSEP .. (include_markup and "exact_rev.pdf" or "exact.pdf"))
 
   if not opts.force then
     local cached = read_json(meta_file)
-    if cached and cached.signature == sig and check_pages_exist(cached.pages) then
+    if cached and cached.ready == true
+       and cached.schema_version == backend.CACHE_SCHEMA_VERSION
+       and cached.signature == sig
+       and check_pages_exist(cached.pages)
+    then
       cached.cache_hit = true
       if opts.on_progress then pcall(opts.on_progress, { event = "stage", stage = "cache_hit", percent = 100 }) end
       callback(cached)
-      return
+      return handle
     end
   end
 
   core.add_thread(function()
     local res, err
     if PLATFORM == "Windows" then
-      local action = is_pdf and "render_pdf_only" or "export_and_render"
-      if not is_pdf and not opts.force then
+      local need_export = not is_pdf
+      if need_export and not opts.force then
         local pm = read_json(pdf_meta_file)
         local pinfo = system.get_file_info(out_pdf)
-        if pm and pm.signature == sig and pinfo and pinfo.type == "file" then
-          action = "render_pdf_only"
+        if pm and pm.ready == true
+           and pm.schema_version == backend.CACHE_SCHEMA_VERSION
+           and pm.signature == sig
+           and pinfo and pinfo.type == "file" and (pinfo.size or 0) > 0
+        then
+          need_export = false
         end
       end
-      res, err = run_win_helper({
-        action = action,
-        input_path = is_pdf and path or (action == "render_pdf_only" and out_pdf or path),
-        out_pdf = out_pdf,
-        pages_dir = pages_dir,
-        scale = scale,
-        backend = pref,
-        result_file = doc_cache .. PATHSEP .. "result.json",
-      }, opts)
+
+      if need_export then
+        local acquired, qerr = acquire_office_slot(handle, opts.on_progress)
+        if not acquired then
+          if not handle.cancelled then callback(nil, qerr or "cancelled") end
+          return
+        end
+        local ok_call, r_res, r_err = pcall(run_win_helper, {
+          action = "export_and_render",
+          input_path = path,
+          out_pdf = out_pdf,
+          pages_dir = pages_dir,
+          scale = scale,
+          backend = pref,
+          include_markup = include_markup,
+        }, {
+          job_dir = doc_cache,
+          timeout_ms = opts.timeout_ms,
+          on_progress = opts.on_progress,
+          on_page = opts.on_page,
+        }, handle)
+        release_office_slot(handle)
+        if not ok_call then
+          err = tostring(r_res)
+        else
+          res, err = r_res, r_err
+        end
+      else
+        res, err = run_win_helper({
+          action = "render_pdf_only",
+          input_path = is_pdf and path or out_pdf,
+          out_pdf = out_pdf,
+          pages_dir = pages_dir,
+          scale = scale,
+          backend = pref,
+        }, {
+          job_dir = doc_cache,
+          timeout_ms = opts.timeout_ms,
+          on_progress = opts.on_progress,
+          on_page = opts.on_page,
+        }, handle)
+      end
     else
-      res, err = run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, opts)
+      if not is_pdf then
+        local acquired, qerr = acquire_office_slot(handle, opts.on_progress)
+        if not acquired then
+          if not handle.cancelled then callback(nil, qerr or "cancelled") end
+          return
+        end
+        local ok_call, r_res, r_err = pcall(run_unix_render, path, out_pdf, pages_dir, scale, is_pdf, pref, opts, handle)
+        release_office_slot(handle)
+        if not ok_call then
+          err = tostring(r_res)
+        else
+          res, err = r_res, r_err
+        end
+      else
+        res, err = run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, opts, handle)
+      end
     end
 
+    if handle.cancelled then
+      return
+    end
     if res and res.ok then
+      res.ready = true
+      res.schema_version = backend.CACHE_SCHEMA_VERSION
       res.signature = sig
       res.scale = scale
-      write_json(meta_file, res)
+      res.include_markup = include_markup
+      write_json_atomic(meta_file, res)
       if not is_pdf and res.pdf_path then
-        write_json(pdf_meta_file, { signature = sig, pdf_path = res.pdf_path, backend = res.backend })
+        write_json_atomic(pdf_meta_file, {
+          ready = true,
+          schema_version = backend.CACHE_SCHEMA_VERSION,
+          signature = sig,
+          pdf_path = res.pdf_path,
+          backend = res.backend,
+          export_mode = res.export_mode,
+          include_markup = include_markup,
+          page_count = res.page_count,
+          word_ms = res.word_ms,
+          open_ms = res.open_ms,
+          export_ms = res.export_ms,
+        })
       end
       callback(res)
     else
       callback(nil, err or (res and res.error) or "Exact Layout rendering failed")
     end
   end)
+
+  return handle
 end
 
 ---Re-render specific pages from the cached high-fidelity PDF at target pixel width for crisp high zoom.
@@ -307,101 +1472,33 @@ end
 ---@param page_numbers integer[]
 ---@param target_width number
 ---@param callback fun(result?: table, err?: string)
-function backend.rerender_pages(pdf_path, doc_path, page_numbers, target_width, callback)
-  if type(pdf_path) ~= "string" or type(page_numbers) ~= "table" or #page_numbers == 0 then
-    callback(nil, "Invalid arguments for page re-render")
-    return
-  end
-  local info = system.get_file_info(pdf_path)
-  if not info or info.type ~= "file" then
-    callback(nil, "Cached PDF not found: " .. tostring(pdf_path))
-    return
-  end
-
-  local q_w = math.min(3200, math.max(400, math.floor(((tonumber(target_width) or 1600) + 99) / 100) * 100))
-  local zoom_dir = backend.cache_dir_for(doc_path or pdf_path) .. PATHSEP .. "zoom_cache"
-
-  -- Return instant cache hit if all requested zoomed page PNGs already exist
-  local cached_pages = {}
-  local all_cached = true
-  for _, pnum in ipairs(page_numbers) do
-    local ppath = string.format("%s%szoom_p%d_w%d.png", zoom_dir, PATHSEP, pnum, q_w)
-    local pinfo = system.get_file_info(ppath)
-    if pinfo and pinfo.type == "file" then
-      cached_pages[#cached_pages + 1] = { page = pnum, path = ppath, width = q_w }
-    else
-      all_cached = false
-      break
-    end
-  end
-  if all_cached and #cached_pages == #page_numbers then
-    callback({ ok = true, cache_hit = true, pages = cached_pages })
-    return
-  end
-
-  core.add_thread(function()
-    if PLATFORM == "Windows" then
-      local res, err = run_win_helper({
-        action = "render_pages",
-        input_path = pdf_path,
-        pages_dir = zoom_dir,
-        pages = page_numbers,
-        target_width = q_w,
-        result_file = zoom_dir .. PATHSEP .. "zoom_result.json",
-      })
-      if res and res.ok then
-        callback(res)
-      else
-        callback(nil, err or "High-zoom page re-render failed")
-      end
-    else
-      common.mkdirp(zoom_dir)
-      local out_pages = {}
-      for _, pnum in ipairs(page_numbers) do
-        local out_png = string.format("%s%szoom_p%d_w%d.png", zoom_dir, PATHSEP, pnum, q_w)
-        local stem = string.format("%s%stmp_p%d_w%d", zoom_dir, PATHSEP, pnum, q_w)
-        local ps = tostring(pnum)
-        local ws = tostring(q_w)
-        local ok_render = false
-        local p_ppm = process.start({
-          "pdftoppm", "-png", "-singlefile", "-f", ps, "-l", ps,
-          "-scale-to-x", ws, "-scale-to-y", "-1", pdf_path, stem
-        })
-        if p_ppm and p_ppm:wait(60000) == 0 and system.get_file_info(stem .. ".png") then
-          os.remove(out_png)
-          os.rename(stem .. ".png", out_png)
-          ok_render = true
-        else
-          local p_mu = process.start({
-            "mutool", "draw", "-F", "png", "-w", ws, "-o", out_png, pdf_path, ps
-          })
-          if p_mu and p_mu:wait(60000) == 0 and system.get_file_info(out_png) then
-            ok_render = true
-          end
-        end
-        if ok_render then
-          out_pages[#out_pages + 1] = { page = pnum, path = out_png, width = q_w }
-        end
-      end
-      if #out_pages > 0 then
-        callback({ ok = true, pages = out_pages })
-      else
-        callback(nil, "Failed to re-render pages from PDF")
-      end
-    end
-  end)
+---@param opts? { include_markup?: boolean, signature?: string, timeout_ms?: integer, on_page?: fun(ev:table) }
+---@return table handle
+function backend.rerender_pages(pdf_path, doc_path, page_numbers, target_width, callback, opts)
+  opts = opts or {}
+  return backend.render_pages(pdf_path, doc_path, {
+    pages = page_numbers,
+    target_width = target_width or 1600,
+    include_markup = opts.include_markup,
+    signature = opts.signature,
+    priority = "high",
+    timeout_ms = opts.timeout_ms,
+    on_page = opts.on_page,
+  }, callback)
 end
 
----Convert legacy binary .doc to a cached .docx for Reading Mode, asynchronously.
+---Convert legacy binary .doc to a cached .docx for Reading Mode, asynchronously via Office serial queue.
 ---@param path string
----@param opts? { backend?: string, force?: boolean }
+---@param opts? { backend?: string, force?: boolean, on_progress?: fun(ev:table) }
 ---@param callback fun(docx_path?: string, err?: string)
+---@return table handle
 function backend.convert_doc_to_docx(path, opts, callback)
   opts = opts or {}
-  local sig = file_signature(path)
+  local handle = create_handle("doc_to_docx")
+  local sig = backend.file_fingerprint(path)
   if not sig then
     callback(nil, "File does not exist: " .. tostring(path))
-    return
+    return handle
   end
 
   local doc_cache = backend.cache_dir_for(path)
@@ -411,52 +1508,98 @@ function backend.convert_doc_to_docx(path, opts, callback)
   if not opts.force then
     local cached = read_json(meta_file)
     local info = system.get_file_info(out_docx)
-    if cached and cached.signature == sig and info and info.type == "file" then
+    if cached and cached.ready == true
+       and cached.schema_version == backend.CACHE_SCHEMA_VERSION
+       and cached.signature == sig
+       and info and info.type == "file" and (info.size or 0) > 0
+    then
       callback(out_docx)
-      return
+      return handle
     end
   end
 
   core.add_thread(function()
+    local acquired, qerr = acquire_office_slot(handle, opts.on_progress)
+    if not acquired then
+      if not handle.cancelled then callback(nil, qerr or "cancelled") end
+      return
+    end
+
     if PLATFORM == "Windows" then
-      local res, err = run_win_helper({
+      local ok_call, res, err = pcall(run_win_helper, {
         action = "doc_to_docx",
         input_path = path,
         out_docx = out_docx,
         backend = opts.backend or "auto",
-        result_file = doc_cache .. PATHSEP .. "doc_result.json",
-      }, opts)
-      if res and res.ok then
-        write_json(meta_file, { signature = sig, docx_path = out_docx })
+      }, {
+        job_dir = doc_cache,
+        timeout_ms = opts.timeout_ms,
+        on_progress = opts.on_progress,
+      }, handle)
+      release_office_slot(handle)
+      if handle.cancelled then return end
+      if ok_call and res and res.ok then
+        write_json_atomic(meta_file, {
+          ready = true,
+          schema_version = backend.CACHE_SCHEMA_VERSION,
+          signature = sig,
+          docx_path = out_docx,
+          backend = res.backend,
+        })
         callback(out_docx)
       else
-        callback(nil, err or "Failed to convert .doc to .docx")
+        callback(nil, (not ok_call and tostring(res)) or err or "Failed to convert .doc to .docx")
       end
     else
       local soffice = find_unix_converter(opts.backend or "auto")
       if not soffice then
+        release_office_slot(handle)
         callback(nil, "LibreOffice (soffice) is required to convert legacy .doc files.")
         return
       end
-      common.mkdirp(doc_cache)
+      local tmp_dir = doc_cache .. PATHSEP .. "lo_" .. next_id("doc")
+      common.mkdirp(tmp_dir)
       local p = process.start({
-        soffice, "--headless", "--norestore", "--convert-to", "docx", "--outdir", doc_cache, path
+        soffice, "--headless", "--norestore", "--convert-to", "docx", "--outdir", tmp_dir, path
       })
-      if p and p:wait(120000) == 0 then
-        local produced = doc_cache .. PATHSEP .. common.basename(path):gsub("%.[^.]+$", "") .. ".docx"
-        if produced ~= out_docx and system.get_file_info(produced) then
-          os.remove(out_docx)
+      local rc = p and wait_proc_cancellable(p, 120000, handle)
+      release_office_slot(handle)
+      if handle.cancelled then
+        rm_rf(tmp_dir)
+        return
+      end
+      if rc == 0 then
+        local produced
+        for _, name in ipairs(system.list_dir(tmp_dir) or {}) do
+          if name:lower():match("%.docx$") then
+            produced = tmp_dir .. PATHSEP .. name
+            break
+          end
+        end
+        if produced then
+          pcall(os.remove, out_docx)
           os.rename(produced, out_docx)
         end
-        if system.get_file_info(out_docx) then
-          write_json(meta_file, { signature = sig, docx_path = out_docx })
+        rm_rf(tmp_dir)
+        local finfo = system.get_file_info(out_docx)
+        if finfo and finfo.type == "file" and (finfo.size or 0) > 0 then
+          write_json_atomic(meta_file, {
+            ready = true,
+            schema_version = backend.CACHE_SCHEMA_VERSION,
+            signature = sig,
+            docx_path = out_docx,
+          })
           callback(out_docx)
           return
         end
+      else
+        rm_rf(tmp_dir)
       end
       callback(nil, "LibreOffice .doc to .docx conversion failed.")
     end
   end)
+
+  return handle
 end
 
 return backend
