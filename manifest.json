@@ -1,0 +1,26 @@
+{
+  "addons": [
+    {
+      "id": "doclens",
+      "name": "DocLens",
+      "description": "Dual-mode Word (.docx/.doc) & PDF viewer for Pragtical: fast native Reading Mode (OOXML -> Markdown) + Exact Layout Mode (Office/LibreOffice -> HiDPI pages), with configurable default & OS-open startup modes.",
+      "version": "1.0.0",
+      "mod_version": "3",
+      "type": "plugin",
+      "path": "plugins/doclens",
+      "tags": [
+        "docx",
+        "doc",
+        "pdf",
+        "word",
+        "viewer",
+        "reader",
+        "preview"
+      ],
+      "extra": {
+        "author": "TongshiWang",
+        "license": "MIT"
+      }
+    }
+  ]
+}
