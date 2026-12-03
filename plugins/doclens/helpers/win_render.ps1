@@ -5,6 +5,7 @@ param(
   [string]$InputPath,
   [string]$OutPdf,
   [string]$OutDocx,
+  [string]$OutPptx,
   [string]$PagesDir,
   [double]$Scale = 1.5,
   [int[]]$PageNumbers,
@@ -23,6 +24,7 @@ if ($JobFile) {
   if ($job.input_path)                { $InputPath = [string]$job.input_path }
   if ($job.out_pdf)                   { $OutPdf = [string]$job.out_pdf }
   if ($job.out_docx)                  { $OutDocx = [string]$job.out_docx }
+  if ($job.out_pptx)                  { $OutPptx = [string]$job.out_pptx }
   if ($job.pages_dir)                 { $PagesDir = [string]$job.pages_dir }
   if ($job.scale)                     { $Scale = [double]$job.scale }
   if ($job.pages)                     { $PageNumbers = @($job.pages | ForEach-Object { [int]$_ }) }
@@ -235,6 +237,25 @@ function Get-WordHeadingAnchors {
   return ,$out.ToArray()
 }
 
+function Enforce-MacroSecurity {
+  param(
+    $App,
+    [string]$ProgId
+  )
+  [bool]$isMsOffice = ($ProgId -eq 'Word.Application' -or $ProgId -eq 'PowerPoint.Application')
+  try {
+    $App.AutomationSecurity = 3
+    $actual = [string]$App.AutomationSecurity
+    if ($isMsOffice -and $actual -ne '3' -and $actual -ne 'msoAutomationSecurityForceDisable') {
+      throw "AutomationSecurity verification mismatch (expected 3/ForceDisable, got '$actual')"
+    }
+  } catch {
+    if ($isMsOffice) {
+      throw "Refusing to open document: failed to enforce AutomationSecurity=3 on $ProgId ($($_.Exception.Message))"
+    }
+  }
+}
+
 function Invoke-OfficeComExport {
   param(
     [string]$ProgId,
@@ -270,7 +291,7 @@ function Invoke-OfficeComExport {
     $app.Visible = $false
     $app.DisplayAlerts = 0
     try { $app.ScreenUpdating = $false } catch {}
-    try { $app.AutomationSecurity = 3 } catch {}
+    Enforce-MacroSecurity -App $app -ProgId $ProgId
 
     Emit-Event ([PSCustomObject]@{
       event = 'stage'
@@ -317,12 +338,16 @@ function Invoke-OfficeComExport {
       }
     }
 
+    # Close document BEFORE moving $tmpDest because SaveAs2 switches the active open handle onto $tmpDest
+    if ($null -ne $doc) {
+      try { $doc.Close(0) } catch {}
+      try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) } catch {}
+      $doc = $null
+    }
+
     Atomic-MoveFile -TempPath $tmpDest -DestPath $DestPath
   }
   finally {
-    if (Test-Path -LiteralPath $tmpDest) {
-      Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
-    }
     if ($null -ne $doc) {
       try { $doc.Close(0) } catch {}
       try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) } catch {}
@@ -346,6 +371,116 @@ function Invoke-OfficeComExport {
     [GC]::WaitForPendingFinalizers()
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
+    if (Test-Path -LiteralPath $tmpDest) {
+      Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  $deadline = [DateTime]::UtcNow.AddSeconds(4)
+  while ($spawnedPids.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+    $alive = @((Get-Process -Id $spawnedPids -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+    if ($alive.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 120
+  }
+}
+
+function Invoke-PowerPointComExport {
+  param(
+    [string]$ProgId,
+    [string]$SrcPath,
+    [string]$DestPath,
+    [int]$Kind # 1 = PDF, 3 = PPTX
+  )
+  $script:DocAnchors = @()
+  $script:AnchorsMs = 0.0
+  $procName = if ($ProgId -like '*KWPP*' -or $ProgId -like '*Kwpp*' -or $ProgId -like '*Kwps*') { 'wpp' } else { 'POWERPNT' }
+  $beforePids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+  $app = $null
+  $presentations = $null
+  $pres = $null
+  $spawnedPids = @()
+
+  [string]$destDir = Split-Path -Parent $DestPath
+  if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+    $null = New-Item -ItemType Directory -Path $destDir -Force
+  }
+  [string]$destExt = [System.IO.Path]::GetExtension($DestPath)
+  [string]$tmpDest = [System.IO.Path]::Combine($destDir, ('doclens_tmp_' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + $destExt))
+
+  try {
+    $t = [Type]::GetTypeFromProgID($ProgId)
+    if ($null -eq $t) { throw "ProgID not registered: $ProgId" }
+    $app = [Activator]::CreateInstance($t)
+    $afterPids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+    $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
+    $ownedPid = if ($spawnedPids.Count -eq 1) { [int]$spawnedPids[0] } else { 0 }
+
+    # PowerPoint throws if Visible = $false; PpAlertLevel.ppAlertsNone = 1 (0 is invalid and leaves alerts enabled)
+    try { $app.DisplayAlerts = 1 } catch {}
+    Enforce-MacroSecurity -App $app -ProgId $ProgId
+
+    Emit-Event ([PSCustomObject]@{
+      event = 'stage'
+      stage = 'exporting_pdf'
+      indeterminate = $true
+      owned_com_pid = $ownedPid
+    })
+
+    $presentations = $app.Presentations
+    $swOpen = [System.Diagnostics.Stopwatch]::StartNew()
+    $pres = $presentations.Open([string]$SrcPath, -1, 0, 0)
+    $swOpen.Stop()
+    $script:OpenMs = [Math]::Round($swOpen.Elapsed.TotalMilliseconds, 1)
+
+    $swExp = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($Kind -eq 1) {
+      try {
+        # ppSaveAsPDF = 32 works cleanly via late-bound PowerShell COM (ExportAsFixedFormat can reject int boxing)
+        $pres.SaveAs([string]$tmpDest, 32)
+        $script:ExportModeTag = 'ppt_saveas_pdf'
+      } catch {
+        # ppFixedFormatTypePDF = 2
+        $pres.ExportAsFixedFormat([string]$tmpDest, 2)
+        $script:ExportModeTag = 'ppt_fixed_format'
+      }
+    } else {
+      # ppSaveAsOpenXMLPresentation = 24
+      $pres.SaveAs([string]$tmpDest, 24)
+      $script:ExportModeTag = 'pres_to_pptx'
+    }
+    $swExp.Stop()
+    $script:ExportMs = [Math]::Round($swExp.Elapsed.TotalMilliseconds, 1)
+
+    # Close presentation BEFORE moving $tmpDest because SaveAs switches the active open handle onto $tmpDest
+    if ($null -ne $pres) {
+      try { $pres.Close() } catch {}
+      try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($pres) } catch {}
+      $pres = $null
+    }
+
+    Atomic-MoveFile -TempPath $tmpDest -DestPath $DestPath
+  }
+  finally {
+    if ($null -ne $pres) {
+      try { $pres.Close() } catch {}
+      try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($pres) } catch {}
+    }
+    if ($null -ne $presentations) {
+      try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($presentations) } catch {}
+    }
+    if ($null -ne $app) {
+      if ($spawnedPids.Count -gt 0) {
+        try { $app.Quit() } catch {}
+      }
+      try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($app) } catch {}
+    }
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    if (Test-Path -LiteralPath $tmpDest) {
+      Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+    }
   }
 
   $deadline = [DateTime]::UtcNow.AddSeconds(4)
@@ -365,11 +500,25 @@ function Convert-Document {
     [bool]$WithMarkup = $false
   )
 
-  $order = switch ($PrefBackend) {
-    'word'        { @('word') }
-    'wps'         { @('wps') }
-    'libreoffice' { @('libreoffice') }
-    default       { @('word', 'wps', 'libreoffice') }
+  $srcExt = [System.IO.Path]::GetExtension($SrcPath).ToLowerInvariant()
+  $isPres = ($Kind -eq 3) -or ($srcExt -in @('.pptx', '.ppt', '.ppsx', '.pps', '.odp'))
+  $isWpsDoc = ($srcExt -in @('.wps', '.wpt'))
+
+  if ($isPres) {
+    $order = switch ($PrefBackend) {
+      'word'        { @('powerpoint') }
+      'powerpoint'  { @('powerpoint') }
+      'wps'         { @('wps_pres') }
+      'libreoffice' { @('libreoffice') }
+      default       { @('powerpoint', 'wps_pres', 'libreoffice') }
+    }
+  } else {
+    $order = switch ($PrefBackend) {
+      'word'        { @('word') }
+      'wps'         { @('wps') }
+      'libreoffice' { @('libreoffice') }
+      default       { if ($isWpsDoc) { @('wps', 'libreoffice', 'word') } else { @('word', 'wps', 'libreoffice') } }
+    }
   }
 
   $script:BackendErrors = @()
@@ -404,12 +553,42 @@ function Convert-Document {
         $script:BackendErrors += 'WPS COM: not installed'
       }
     }
+    elseif ($b -eq 'powerpoint') {
+      if ($null -ne [Type]::GetTypeFromProgID('PowerPoint.Application')) {
+        try {
+          Invoke-PowerPointComExport -ProgId 'PowerPoint.Application' -SrcPath $SrcPath -DestPath $DestPath -Kind $Kind
+          if (Test-Path -LiteralPath $DestPath) { return 'powerpoint' }
+          $script:BackendErrors += 'PowerPoint COM: output file missing after export'
+        } catch {
+          $script:BackendErrors += "PowerPoint COM: $($_.Exception.Message)"
+        }
+      } else {
+        $script:BackendErrors += 'PowerPoint COM: not installed'
+      }
+    }
+    elseif ($b -eq 'wps_pres') {
+      $prog = $null
+      foreach ($p in @('KWPP.Application', 'Kwpp.Application')) {
+        if ($null -ne [Type]::GetTypeFromProgID($p)) { $prog = $p; break }
+      }
+      if ($prog) {
+        try {
+          Invoke-PowerPointComExport -ProgId $prog -SrcPath $SrcPath -DestPath $DestPath -Kind $Kind
+          if (Test-Path -LiteralPath $DestPath) { return 'wps' }
+          $script:BackendErrors += 'WPS Presentation COM: output file missing after export'
+        } catch {
+          $script:BackendErrors += "WPS Presentation COM: $($_.Exception.Message)"
+        }
+      } else {
+        $script:BackendErrors += 'WPS Presentation COM: not installed'
+      }
+    }
     elseif ($b -eq 'libreoffice') {
       $soffice = Find-LibreOffice
       if ($soffice) {
         try {
           Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true; owned_com_pid = 0 })
-          $fmt = if ($Kind -eq 1) { 'pdf' } else { 'docx' }
+          $fmt = if ($Kind -eq 1) { 'pdf' } elseif ($Kind -eq 3) { 'pptx' } else { 'docx' }
           $outDir = Split-Path -Parent $DestPath
           [string]$tmpOutDir = [System.IO.Path]::Combine($outDir, ('lo_' + [Guid]::NewGuid().ToString('N').Substring(0, 8)))
           $null = New-Item -ItemType Directory -Path $tmpOutDir -Force
@@ -477,11 +656,11 @@ try {
   $resolvedInput = (Resolve-Path -LiteralPath $InputPath).Path
   $ext = [System.IO.Path]::GetExtension($resolvedInput).ToLowerInvariant()
 
-  if ($ext -eq '.docx' -and (Test-DocxOleMagic -Path $resolvedInput)) {
-    Fail-Result -Code 'encrypted' -Message 'This .docx file is encrypted / password-protected (OLE container) and cannot be opened without a password.'
+  if ($ext -in @('.docx', '.docm', '.dotx', '.dotm', '.pptx', '.ppsx') -and (Test-DocxOleMagic -Path $resolvedInput)) {
+    Fail-Result -Code 'encrypted' -Message ("This $ext file is encrypted / password-protected (OLE container) and cannot be opened without a password.")
   }
 
-  if ($Action -eq 'export_and_render' -or $Action -eq 'export_pdf' -or $Action -eq 'doc_to_docx') {
+  if ($Action -eq 'export_and_render' -or $Action -eq 'export_pdf' -or $Action -eq 'doc_to_docx' -or $Action -eq 'pres_to_pptx') {
     Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'starting'; indeterminate = $true })
   }
 
@@ -496,6 +675,24 @@ try {
       ok = $true
       backend = $used
       docx_path = $OutDocx
+      word_ms = [Math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+      open_ms = $script:OpenMs
+      export_ms = $script:ExportMs
+    })
+    exit 0
+  }
+
+  if ($Action -eq 'pres_to_pptx') {
+    if (-not $OutPptx) { Fail-Result -Code 'bad_args' -Message 'Missing OutPptx' }
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $OutPptx) -Force
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $used = Convert-Document -SrcPath $resolvedInput -DestPath $OutPptx -Kind 3 -PrefBackend $Backend -WithMarkup $false
+    $sw.Stop()
+    Emit-Result ([PSCustomObject]@{
+      event = 'done'
+      ok = $true
+      backend = $used
+      pptx_path = $OutPptx
       word_ms = [Math]::Round($sw.Elapsed.TotalMilliseconds, 1)
       open_ms = $script:OpenMs
       export_ms = $script:ExportMs

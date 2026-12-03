@@ -8,6 +8,7 @@ local View = require "core.view"
 local MarkdownView = require "core.markdownview"
 
 local docx_parser = require "plugins.doclens.docx_parser"
+local pptx_parser = require "plugins.doclens.pptx_parser"
 local exact_backend = require "plugins.doclens.exact_backend"
 
 ---@class plugins.doclens.view : core.view
@@ -17,9 +18,65 @@ DocLensView.context = "session"
 
 local view_seq = 0
 
-local SUPPORTED_WORD = {
+local active_views = {}
+local global_lru_clock = 0
+local global_evicted_since_gc = 0
+local global_canvas_evictions = 0
+local global_budget_override_bytes = nil
+
+local function register_active_view(view)
+  for _, v in ipairs(active_views) do
+    if v == view then return end
+  end
+  active_views[#active_views + 1] = view
+end
+
+local function unregister_active_view(view)
+  for i = #active_views, 1, -1 do
+    if active_views[i] == view then
+      table.remove(active_views, i)
+    end
+  end
+end
+
+local function release_page_canvases(p)
+  p.scaled_image = nil
+  p.scaled_src = nil
+  p.scaled_w = 0
+  p.scaled_h = 0
+  p.hd_image = nil
+  p.hd_w = 0
+  p.hd_h = 0
+  p.image = nil
+  p.img_w = 0
+  p.img_h = 0
+end
+
+local SUPPORTED_WORD_OOXML = {
   docx = true,
+  docm = true,
+  dotx = true,
+  dotm = true,
+}
+
+local SUPPORTED_WORD_CONVERT = {
   doc = true,
+  dot = true,
+  rtf = true,
+  odt = true,
+  wps = true,
+  wpt = true,
+}
+
+local SUPPORTED_PRES_OOXML = {
+  pptx = true,
+  ppsx = true,
+}
+
+local SUPPORTED_PRES_CONVERT = {
+  ppt = true,
+  pps = true,
+  odp = true,
 }
 
 local SUPPORTED_PDF = {
@@ -38,23 +95,38 @@ function DocLensView:__tostring()
   return "DocLensView"
 end
 
+---Classify a file path into its DocLens document family.
+---@param path string
+---@return '"pdf"'|'"word_ooxml"'|'"word_convert"'|'"pres_ooxml"'|'"pres_convert"'|nil kind
+---@return string? ext
+function DocLensView.get_kind(path)
+  if type(path) ~= "string" then return nil end
+  local ext = path:match("%.([^.]+)$")
+  if not ext then return nil end
+  ext = ext:lower()
+  if SUPPORTED_WORD_OOXML[ext] then return "word_ooxml", ext end
+  if SUPPORTED_WORD_CONVERT[ext] then return "word_convert", ext end
+  if SUPPORTED_PRES_OOXML[ext] then return "pres_ooxml", ext end
+  if SUPPORTED_PRES_CONVERT[ext] then return "pres_convert", ext end
+  if SUPPORTED_PDF[ext] then return "pdf", ext end
+  return nil
+end
+
 ---Check whether a file path can be opened in DocLens.
 ---@param path string
 ---@param include_pdf? boolean
+---@param include_pres? boolean
 ---@return boolean supported
 ---@return string? ext
-function DocLensView.is_supported(path, include_pdf)
-  if type(path) ~= "string" then return false end
-  local ext = path:match("%.([^.]+)$")
-  if not ext then return false end
-  ext = ext:lower()
-  if SUPPORTED_WORD[ext] then
-    return true, ext
+function DocLensView.is_supported(path, include_pdf, include_pres)
+  local kind, ext = DocLensView.get_kind(path)
+  if not kind then return false end
+  if kind == "pdf" then
+    return include_pdf ~= false, ext
+  elseif kind == "pres_ooxml" or kind == "pres_convert" then
+    return include_pres ~= false, ext
   end
-  if include_pdf ~= false and SUPPORTED_PDF[ext] then
-    return true, ext
-  end
-  return false
+  return true, ext
 end
 
 local function file_signature(path)
@@ -119,9 +191,11 @@ function DocLensView:new(path, opts)
   view_seq = view_seq + 1
   self.view_id = view_seq
   self.path = common.normalize_path(path)
-  local _, ext = DocLensView.is_supported(self.path, true)
+  local kind, ext = DocLensView.get_kind(self.path)
+  self.kind = kind or "word_ooxml"
   self.ext = ext or "docx"
-  self.is_pdf = (self.ext == "pdf")
+  self.is_pdf = (self.kind == "pdf")
+  self.is_presentation = (self.kind == "pres_ooxml" or self.kind == "pres_convert")
 
   self.mode = self.is_pdf and "exact" or (opts.mode == "exact" and "exact" or "reading")
   self.show_revisions = opts.show_revisions == true
@@ -194,9 +268,15 @@ function DocLensView:new(path, opts)
   self._last_vp_scroll_y = 0
   self._last_vp_scroll_to_y = 0
 
-  -- Toolbar interaction state
+  -- Toolbar & error card interaction state
   self.toolbar_buttons = {}
   self.hovered_btn_id = nil
+  self.error_buttons = {}
+  self.hovered_err_btn_id = nil
+  self._was_active_view = false
+
+  register_active_view(self)
+  exact_backend.retain_cache_dir(self.path)
 
   self:load_current_mode(false)
 end
@@ -220,16 +300,7 @@ end
 function DocLensView:release_all_canvases()
   local had_bytes = self.canvas_resident_bytes or 0
   for _, p in ipairs(self.exact_pages or {}) do
-    p.scaled_image = nil
-    p.scaled_src = nil
-    p.scaled_w = 0
-    p.scaled_h = 0
-    p.hd_image = nil
-    p.hd_w = 0
-    p.hd_h = 0
-    p.image = nil
-    p.img_w = 0
-    p.img_h = 0
+    release_page_canvases(p)
   end
   self.canvas_resident_bytes = 0
   self.evicted_bytes_since_gc = 0
@@ -244,6 +315,8 @@ function DocLensView:release_all_canvases()
 end
 
 function DocLensView:dispose()
+  if self._disposed then return end
+  self._disposed = true
   self.load_generation = (self.load_generation or 0) + 1
   self.viewport_render_gen = (self.viewport_render_gen or 0) + 1
   self.hd_rerender_gen = (self.hd_rerender_gen or 0) + 1
@@ -257,6 +330,26 @@ function DocLensView:dispose()
   self.bg_rendering = false
   self:cancel_active_tasks()
   self:release_all_canvases()
+  unregister_active_view(self)
+  exact_backend.release_cache_dir(self.path)
+  if self.exact_pdf_path then
+    local still_used = false
+    local target = common.normalize_path(self.exact_pdf_path)
+    if PLATFORM == "Windows" then target = target:ulower() end
+    for _, v in ipairs(active_views) do
+      if v.exact_pdf_path then
+        local other = common.normalize_path(v.exact_pdf_path)
+        if PLATFORM == "Windows" then other = other:ulower() end
+        if other == target then
+          still_used = true
+          break
+        end
+      end
+    end
+    if not still_used then
+      exact_backend.release_pdf_handle(self.exact_pdf_path)
+    end
+  end
 end
 
 function DocLensView:try_close(do_close)
@@ -406,6 +499,9 @@ function DocLensView:get_reading_heading_positions()
     return {}, 1
   end
   self:sync_md_geometry()
+  if (mv.size and mv.size.x or 0) > 0 and mv.update then
+    pcall(mv.update, mv)
+  end
   local total_h = mv:get_scrollable_size()
   local md_max_y = math.max(1, total_h - (mv.size and mv.size.y or 0))
   local headings = {}
@@ -447,6 +543,7 @@ function DocLensView:get_reading_heading_positions()
     end
     local h_idx = 1
     local cmds = (mv.layout and mv.layout.commands) or {}
+    local wrap_look, wrap_acc, wrap_y = nil, nil, nil
     for _, cmd in ipairs(cmds) do
       if h_idx > #block_headings then break end
       if cmd.type == "text" and cmd.fragments then
@@ -458,22 +555,48 @@ function DocLensView:get_reading_heading_positions()
         end
         local line_norm = normalize_anchor_text(table.concat(parts))
         if line_norm ~= "" then
-          for look = h_idx, math.min(#block_headings, h_idx + 2) do
-            local target = block_headings[look]
-            local matched = (line_norm == target.norm)
-              or (#line_norm >= 6 and target.norm:sub(1, #line_norm) == line_norm)
-            if matched then
-              headings[#headings + 1] = {
-                level = target.level,
-                text = target.text,
-                norm = target.norm,
-                y = cmd.y or 0,
-              }
-              h_idx = look + 1
-              break
+          local matched_look = nil
+          if wrap_look and wrap_look >= h_idx and wrap_look <= math.min(#block_headings, h_idx + 2) then
+            local target = block_headings[wrap_look]
+            local joined = wrap_acc .. " " .. line_norm
+            if joined == target.norm or (#joined >= 6 and target.norm:sub(1, #joined) == joined) then
+              wrap_acc = joined
+              if joined == target.norm or #joined >= math.min(12, #target.norm) then
+                matched_look = wrap_look
+              end
+            else
+              wrap_look, wrap_acc, wrap_y = nil, nil, nil
             end
           end
+          if not matched_look and not wrap_look then
+            for look = h_idx, math.min(#block_headings, h_idx + 2) do
+              local target = block_headings[look]
+              if line_norm == target.norm or (#line_norm >= 6 and target.norm:sub(1, #line_norm) == line_norm) then
+                matched_look = look
+                wrap_y = cmd.y or 0
+                break
+              elseif #line_norm >= 2 and #target.norm > #line_norm and target.norm:sub(1, #line_norm) == line_norm then
+                wrap_look = look
+                wrap_acc = line_norm
+                wrap_y = cmd.y or 0
+                break
+              end
+            end
+          end
+          if matched_look then
+            local target = block_headings[matched_look]
+            headings[#headings + 1] = {
+              level = target.level,
+              text = target.text,
+              norm = target.norm,
+              y = wrap_y or cmd.y or 0,
+            }
+            h_idx = matched_look + 1
+            wrap_look, wrap_acc, wrap_y = nil, nil, nil
+          end
         end
+      elseif cmd.type == "rect" then
+        wrap_look, wrap_acc, wrap_y = nil, nil, nil
       end
     end
   end
@@ -717,7 +840,7 @@ function DocLensView:attach_markdown(md_text, unzip_dir)
   end
 end
 
-function DocLensView:parse_and_mount_docx(docx_path, force_unzip)
+function DocLensView:parse_and_mount_ooxml(archive_path, parser_mod, marker_xml, force_unzip)
   local cache_dir = exact_backend.cache_dir_for(self.path)
   local unzip_dir = cache_dir .. PATHSEP .. "unzipped"
   local sig_file = unzip_dir .. PATHSEP .. ".doclens_sig"
@@ -727,14 +850,14 @@ function DocLensView:parse_and_mount_docx(docx_path, force_unzip)
     local fh = io.open(sig_file, "rb")
     local existing_sig = fh and fh:read("*a")
     if fh then fh:close() end
-    local doc_info = system.get_file_info(unzip_dir .. "/word/document.xml")
+    local doc_info = system.get_file_info(unzip_dir .. "/" .. marker_xml)
     if existing_sig ~= self.signature or not doc_info then
       need_unzip = true
     end
   end
 
   if need_unzip then
-    local ok_u, uerr = docx_parser.unzip(docx_path, unzip_dir)
+    local ok_u, uerr = docx_parser.unzip(archive_path, unzip_dir)
     if not ok_u then
       return false, uerr
     end
@@ -749,7 +872,7 @@ function DocLensView:parse_and_mount_docx(docx_path, force_unzip)
     end
   end
 
-  local parsed, perr = docx_parser.unpacked_to_markdown(unzip_dir, {
+  local parsed, perr = parser_mod.unpacked_to_markdown(unzip_dir, {
     show_revisions = self.show_revisions,
   })
   if not parsed then
@@ -764,6 +887,14 @@ function DocLensView:parse_and_mount_docx(docx_path, force_unzip)
   return true
 end
 
+function DocLensView:parse_and_mount_docx(docx_path, force_unzip)
+  return self:parse_and_mount_ooxml(docx_path, docx_parser, "word/document.xml", force_unzip)
+end
+
+function DocLensView:parse_and_mount_pptx(pptx_path, force_unzip)
+  return self:parse_and_mount_ooxml(pptx_path, pptx_parser, "ppt/presentation.xml", force_unzip)
+end
+
 function DocLensView:load_reading_mode(force)
   self:cancel_active_tasks()
   local gen = self.load_generation + 1
@@ -771,12 +902,16 @@ function DocLensView:load_reading_mode(force)
   self.error_message = nil
   self.bg_rendering = false
 
-  local fmt = docx_parser.detect_format(self.path)
-  if self.ext == "docx" and fmt == "ole" then
-    self.loading = false
-    self.error_message = tr("This .docx file is encrypted / password-protected and cannot be opened without a password.")
-    core.redraw = true
-    return
+  if self.kind == "word_ooxml" or self.kind == "pres_ooxml" then
+    local fmt = docx_parser.detect_format(self.path)
+    if fmt == "ole" then
+      self.loading = false
+      self.error_message = (self.ext == "docx")
+        and tr("This .docx file is encrypted / password-protected and cannot be opened without a password.")
+        or tr("This file is encrypted / password-protected and cannot be opened without a password.")
+      core.redraw = true
+      return
+    end
   end
 
   self.loading = true
@@ -790,18 +925,22 @@ function DocLensView:load_reading_mode(force)
   local cfg = self:get_config()
   core.add_thread(function()
     if self.load_generation ~= gen then return end
-    local source_docx = self.path
-    if self.ext == "doc" then
-      self.loading_message = tr("Converting legacy .doc for Reading Mode...")
+    local source_pkg = self.path
+    if self.kind == "word_convert" or self.kind == "pres_convert" then
+      local is_pres = (self.kind == "pres_convert")
+      self.loading_message = is_pres
+        and tr("Converting presentation for Reading Mode...")
+        or tr("Converting document for Reading Mode...")
       self.progress_stage = "exporting_pdf"
       core.redraw = true
       local done, conv_path, conv_err = false, nil, nil
-      local dh = exact_backend.convert_doc_to_docx(self.path, {
+      local fn = is_pres and exact_backend.convert_pres_to_pptx or exact_backend.convert_doc_to_docx
+      local dh = fn(self.path, {
         backend = cfg.exact_backend or "auto",
         force = force,
-      }, function(out_docx, err)
+      }, function(out_path, err)
         self.active_doc_handle = nil
-        conv_path, conv_err = out_docx, err
+        conv_path, conv_err = out_path, err
         done = true
       end)
       if not done and self.load_generation == gen then
@@ -813,15 +952,20 @@ function DocLensView:load_reading_mode(force)
       end
       if not conv_path then
         self.loading = false
-        self.error_message = conv_err or tr("Failed to convert legacy .doc file.")
+        self.error_message = conv_err or (is_pres and tr("Failed to convert presentation file.") or tr("Failed to convert document file."))
         core.redraw = true
         return
       end
-      source_docx = conv_path
+      source_pkg = conv_path
       self.converted_docx = conv_path
     end
 
-    local ok, err = self:parse_and_mount_docx(source_docx, force)
+    local ok, err
+    if self.is_presentation then
+      ok, err = self:parse_and_mount_pptx(source_pkg, force)
+    else
+      ok, err = self:parse_and_mount_docx(source_pkg, force)
+    end
     if self.load_generation ~= gen then return end
     self.loading = false
     self.progress_pct = 100
@@ -882,8 +1026,121 @@ end
 
 function DocLensView:touch_page_lru(p)
   if not p then return end
-  self.lru_clock = (self.lru_clock or 0) + 1
-  p.last_used = self.lru_clock
+  global_lru_clock = global_lru_clock + 1
+  self.lru_clock = global_lru_clock
+  p.last_used = global_lru_clock
+end
+
+function DocLensView.get_global_canvas_budget_bytes()
+  if type(global_budget_override_bytes) == "number" and global_budget_override_bytes > 0 then
+    return global_budget_override_bytes
+  end
+  local mb = tonumber((config.plugins.doclens or {}).global_canvas_memory_budget_mb) or 256
+  return math.max(32, mb) * 1024 * 1024
+end
+
+function DocLensView.set_global_canvas_budget_override(bytes)
+  if type(bytes) == "number" and bytes > 0 then
+    global_budget_override_bytes = bytes
+  else
+    global_budget_override_bytes = nil
+  end
+end
+
+function DocLensView.get_global_canvas_stats()
+  local total = 0
+  local resident_pages = 0
+  for _, vw in ipairs(active_views) do
+    local vt = 0
+    for _, p in ipairs(vw.exact_pages or {}) do
+      local b = DocLensView.page_canvas_bytes(p)
+      if b > 0 then
+        vt = vt + b
+        resident_pages = resident_pages + 1
+      end
+    end
+    vw.canvas_resident_bytes = vt
+    total = total + vt
+  end
+  return {
+    resident_bytes = total,
+    budget_bytes = DocLensView.get_global_canvas_budget_bytes(),
+    resident_pages = resident_pages,
+    view_count = #active_views,
+    evictions = global_canvas_evictions,
+  }
+end
+
+function DocLensView.enforce_global_canvas_lru(active_view, pinned_set)
+  local budget = DocLensView.get_global_canvas_budget_bytes()
+  local total = 0
+  local candidates = {}
+
+  for _, vw in ipairs(active_views) do
+    local is_active = (vw == active_view)
+    local vis_map = nil
+    if not is_active and vw.exact_ready and #(vw.exact_pages or {}) > 0 then
+      local vis = vw:get_visible_page_indices()
+      vis_map = {}
+      for _, idx in ipairs(vis) do
+        vis_map[idx] = true
+      end
+    end
+    local vt = 0
+    for _, p in ipairs(vw.exact_pages or {}) do
+      local b = DocLensView.page_canvas_bytes(p)
+      vt = vt + b
+      if b > 0 then
+        local is_pinned = is_active and pinned_set and pinned_set[p.index]
+        if not is_pinned then
+          local tier = is_active and 3 or ((vis_map and vis_map[p.index]) and 2 or 1)
+          candidates[#candidates + 1] = {
+            view = vw,
+            page = p,
+            tier = tier,
+            last_used = p.last_used or 0,
+          }
+        end
+      end
+    end
+    vw.canvas_resident_bytes = vt
+    total = total + vt
+  end
+
+  if total <= budget or #candidates == 0 then
+    return
+  end
+
+  table.sort(candidates, function(a, b)
+    if a.tier ~= b.tier then
+      return a.tier < b.tier
+    end
+    return a.last_used < b.last_used
+  end)
+
+  local freed = 0
+  for _, item in ipairs(candidates) do
+    if total <= budget then break end
+    local p = item.page
+    local vw = item.view
+    local b = DocLensView.page_canvas_bytes(p)
+    if b > 0 then
+      release_page_canvases(p)
+      total = total - b
+      freed = freed + b
+      vw.canvas_resident_bytes = math.max(0, (vw.canvas_resident_bytes or 0) - b)
+      vw.canvas_evictions = (vw.canvas_evictions or 0) + 1
+      global_canvas_evictions = global_canvas_evictions + 1
+    end
+  end
+
+  if freed > 0 then
+    global_evicted_since_gc = global_evicted_since_gc + freed
+    if global_evicted_since_gc >= 32 * 1024 * 1024 then
+      global_evicted_since_gc = 0
+      collectgarbage("collect")
+    end
+  end
 end
 
 function DocLensView:get_canvas_memory_stats()
@@ -919,6 +1176,7 @@ function DocLensView:enforce_canvas_lru(pinned_set)
 
   if total <= budget or #candidates == 0 then
     self.canvas_resident_bytes = total
+    DocLensView.enforce_global_canvas_lru(self, pinned_set)
     return
   end
 
@@ -931,30 +1189,26 @@ function DocLensView:enforce_canvas_lru(pinned_set)
     if total <= budget then break end
     local b = DocLensView.page_canvas_bytes(p)
     if b > 0 then
-      p.scaled_image = nil
-      p.scaled_src = nil
-      p.scaled_w = 0
-      p.scaled_h = 0
-      p.hd_image = nil
-      p.hd_w = 0
-      p.hd_h = 0
-      p.image = nil
-      p.img_w = 0
-      p.img_h = 0
+      release_page_canvases(p)
       total = total - b
       freed = freed + b
       self.canvas_evictions = (self.canvas_evictions or 0) + 1
+      global_canvas_evictions = global_canvas_evictions + 1
     end
   end
 
   self.canvas_resident_bytes = total
   if freed > 0 then
     self.evicted_bytes_since_gc = (self.evicted_bytes_since_gc or 0) + freed
-    if self.evicted_bytes_since_gc >= 32 * 1024 * 1024 then
+    global_evicted_since_gc = global_evicted_since_gc + freed
+    if self.evicted_bytes_since_gc >= 32 * 1024 * 1024 or global_evicted_since_gc >= 32 * 1024 * 1024 then
       self.evicted_bytes_since_gc = 0
+      global_evicted_since_gc = 0
       collectgarbage("collect")
     end
   end
+
+  DocLensView.enforce_global_canvas_lru(self, pinned_set)
 end
 
 function DocLensView:get_visible_page_indices()
@@ -1445,7 +1699,7 @@ function DocLensView:toggle_mode()
 end
 
 function DocLensView:toggle_revisions()
-  if self.is_pdf then return end
+  if self.is_pdf or self.is_presentation then return end
   if self.mode == "reading" and self.reading_ready and self.md_view and not self.pending_scroll_sync then
     self.pending_scroll_sync = self:capture_scroll_sync()
     self.pending_scroll_ratio = self.pending_scroll_sync.ratio
@@ -1510,6 +1764,7 @@ function DocLensView:layout_exact_pages()
   local pad_y = style.padding.y
   local gap_y = common.round(14 * SCALE)
   local avail_w = math.max(180, (self.size.x > 0 and self.size.x or 900) - pad_x * 2)
+  local avail_h = math.max(240, ((self.size.y > 0 and self.size.y or 740) - self:toolbar_height()) - pad_y * 2)
 
   local max_page_w = 0
   local cur_y = pad_y
@@ -1525,7 +1780,10 @@ function DocLensView:layout_exact_pages()
     target_w = common.clamp(target_w, 120, 4800)
     local ratio = p.orig_h / math.max(1, p.orig_w)
     local target_h = common.clamp(common.round(target_w * ratio), 80, 6400)
-    target_w = common.round(target_h / ratio)
+    if self.is_presentation and self.zoom_mode == "fit" and target_h > avail_h then
+      target_h = math.max(180, avail_h)
+      target_w = common.round(target_h / ratio)
+    end
 
     if p.target_w ~= target_w or p.target_h ~= target_h then
       p.target_w = target_w
@@ -1693,9 +1951,12 @@ function DocLensView:scroll_to_page(page_idx)
   page_idx = common.clamp(page_idx, 1, #self.exact_pages)
   local p = self.exact_pages[page_idx]
   if p then
-    local target_y = math.max(0, p.y_offset - style.padding.y / 2)
     local _, _, _, bh = self:get_content_bounds()
     local view_h = math.max(200, bh)
+    local target_y = math.max(0, p.y_offset - style.padding.y / 2)
+    if self.is_presentation and (p.target_h or 0) < view_h then
+      target_y = math.max(0, p.y_offset - math.floor((view_h - (p.target_h or 0)) / 2))
+    end
     self.scroll.to.y = target_y
     if math.abs(target_y - (self.scroll.y or 0)) > view_h * 1.5 then
       self.scroll.y = target_y
@@ -1750,8 +2011,95 @@ function DocLensView:get_content_bounds()
   return self.position.x, self.position.y + th, self.size.x, math.max(0, self.size.y - th)
 end
 
+function DocLensView.open_with_other_app(path)
+  if not path or path == "" then return end
+  if PLATFORM == "Windows" then
+    local win_path = path:gsub("/", "\\")
+    process.start({ "rundll32.exe", "shell32.dll,OpenAs_RunDLL", win_path }, {
+      stdin = process.REDIRECT_DISCARD,
+      stdout = process.REDIRECT_DISCARD,
+      stderr = process.REDIRECT_DISCARD,
+    })
+  else
+    common.open_in_system(path)
+  end
+end
+
+function DocLensView.reveal_in_folder(path)
+  if not path or path == "" then return end
+  if PLATFORM == "Windows" then
+    local win_path = path:gsub("/", "\\")
+    process.start({ "explorer.exe", "/select," .. win_path }, {
+      stdin = process.REDIRECT_DISCARD,
+      stdout = process.REDIRECT_DISCARD,
+      stderr = process.REDIRECT_DISCARD,
+    })
+  elseif PLATFORM == "Mac OS X" then
+    process.start({ "open", "-R", path }, {
+      stdin = process.REDIRECT_DISCARD,
+      stdout = process.REDIRECT_DISCARD,
+      stderr = process.REDIRECT_DISCARD,
+    })
+  else
+    local dir = common.dirname(path) or path
+    common.open_in_system(dir)
+  end
+end
+
+local function wrap_text_lines(font, text, max_w, max_lines)
+  if not text or text == "" then return {} end
+  local lines = {}
+  local clean = tostring(text):gsub("\r\n", "\n"):gsub("\r", "\n")
+  for raw_line in (clean .. "\n"):gmatch("(.-)\n") do
+    if raw_line ~= "" then
+      local cur = ""
+      for uchar in raw_line:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        local cand = cur .. uchar
+        if cur ~= "" and font:get_width(cand) > max_w then
+          lines[#lines + 1] = cur
+          cur = (uchar == " ") and "" or uchar
+          if #lines >= max_lines then break end
+        else
+          cur = cand
+        end
+      end
+      if #lines < max_lines and cur ~= "" then
+        lines[#lines + 1] = cur
+      end
+      if #lines >= max_lines then break end
+    end
+  end
+  return lines
+end
+
+local function draw_pill_buttons(buttons, hovered_id)
+  for _, b in ipairs(buttons) do
+    local hovered = (hovered_id == b.id) and not b.disabled
+    local fill, border, text_color
+    if b.active then
+      fill = style.island_tab_active_bg or style.selection
+      border = style.island_tab_active_bd or style.accent
+      text_color = style.text
+    elseif hovered then
+      fill = style.line_highlight
+      border = style.accent
+      text_color = style.text
+    else
+      fill = style.background
+      border = style.divider
+      text_color = b.disabled and style.dim or style.text
+    end
+    draw_rounded_pill(b.x, b.y, b.w, b.h, common.round(6 * SCALE), fill, border)
+    common.draw_text(style.font, text_color, b.label, "center", b.x, b.y, b.w, b.h)
+  end
+end
+
 function DocLensView:update()
   DocLensView.super.update(self)
+
+  local is_active = (core.active_view == self)
+  local just_activated = is_active and not self._was_active_view
+  self._was_active_view = is_active
 
   -- Honest two-stage progress animation (smooth marquee when indeterminate; true % when deterministic)
   if self.loading or self.bg_rendering then
@@ -1798,13 +2146,28 @@ function DocLensView:update()
     end
   elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     local prev_w = self._last_exact_layout_w
-    if prev_w ~= self.size.x then
+    local prev_h = self._last_exact_layout_h
+    if prev_w ~= self.size.x or (self.is_presentation and prev_h ~= self.size.y) then
       self._last_exact_layout_w = self.size.x
+      self._last_exact_layout_h = self.size.y
       if self.zoom_mode == "fit" then
         self:layout_exact_pages()
       end
     end
     self:update_current_page()
+    if just_activated then
+      local vis = self:get_visible_page_indices()
+      local pinned, need_restore = {}, false
+      for _, idx in ipairs(vis) do
+        pinned[idx] = true
+        local p = self.exact_pages_map[idx]
+        if p and not p.image then need_restore = true end
+      end
+      DocLensView.enforce_global_canvas_lru(self, pinned)
+      if need_restore then
+        self:schedule_viewport_render(true)
+      end
+    end
     local sy = self.scroll.y or 0
     local sty = self.scroll.to.y or 0
     if math.abs(sy - (self._last_vp_scroll_y or 0)) > 20 * SCALE
@@ -1853,9 +2216,11 @@ function DocLensView:build_toolbar_buttons()
     add_btn("exact", tr("Exact Layout"), self.mode == "exact", false, function()
       self:set_mode("exact")
     end)
-    add_btn("revisions", tr("Revisions"), self.show_revisions, false, function()
-      self:toggle_revisions()
-    end)
+    if not self.is_presentation then
+      add_btn("revisions", tr("Revisions"), self.show_revisions, false, function()
+        self:toggle_revisions()
+      end)
+    end
   else
     add_btn("pdf_badge", tr("PDF Layout"), true, true, nil)
   end
@@ -1900,25 +2265,7 @@ function DocLensView:draw_toolbar()
   renderer.draw_rect(px, py + th - 1, pw, 1, style.divider)
 
   self:build_toolbar_buttons()
-  for _, b in ipairs(self.toolbar_buttons) do
-    local hovered = (self.hovered_btn_id == b.id) and not b.disabled
-    local fill, border, text_color
-    if b.active then
-      fill = style.island_tab_active_bg or style.selection
-      border = style.island_tab_active_bd or style.accent
-      text_color = style.text
-    elseif hovered then
-      fill = style.line_highlight
-      border = style.divider
-      text_color = style.text
-    else
-      fill = style.background
-      border = style.divider
-      text_color = b.disabled and style.dim or style.text
-    end
-    draw_rounded_pill(b.x, b.y, b.w, b.h, common.round(6 * SCALE), fill, border)
-    common.draw_text(style.font, text_color, b.label, "center", b.x, b.y, b.w, b.h)
-  end
+  draw_pill_buttons(self.toolbar_buttons, self.hovered_btn_id)
 
   local info_text
   if self.bg_rendering and self.exact_ready then
@@ -1927,6 +2274,9 @@ function DocLensView:draw_toolbar()
   elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     local zoom_pct = (self.zoom_mode == "fit") and tr("Fit") or string.format("%d%%", common.round(self.zoom_scale * 100))
     info_text = string.format("%d / %d  (%s)", self.current_page or 1, #self.exact_pages, zoom_pct)
+    if self.is_presentation then
+      info_text = info_text .. " · " .. tr("Static Slide")
+    end
     if self.hd_rerender_inflight then
       info_text = info_text .. " · " .. tr("HD")
     end
@@ -1999,16 +2349,66 @@ end
 
 function DocLensView:draw_error_card(title, detail)
   local bx, by, bw, bh = self:get_content_bounds()
-  local card_w = math.min(common.round(540 * SCALE), math.max(220, bw - style.padding.x * 4))
-  local card_h = common.round(128 * SCALE)
+  local card_w = math.min(common.round(580 * SCALE), math.max(260, bw - style.padding.x * 4))
+  local font = style.font
+  local lh = font:get_height()
+  local pad_x = common.round(20 * SCALE)
+  local pad_y = common.round(20 * SCALE)
+  local lines = wrap_text_lines(font, detail, card_w - pad_x * 2, 3)
+
+  local btn_h = common.round(26 * SCALE)
+  local btn_pad = common.round(12 * SCALE)
+  local btn_gap = common.round(8 * SCALE)
+  local specs = {
+    { id = "err_open_with", label = tr("Open With..."), action = function() DocLensView.open_with_other_app(self.path) end },
+    { id = "err_reveal", label = tr("Show in Folder"), action = function() DocLensView.reveal_in_folder(self.path) end },
+  }
+  if not self.is_pdf and self.mode == "exact" then
+    specs[#specs + 1] = { id = "err_reading", label = tr("Reading Mode"), action = function() self:set_mode("reading") end }
+  end
+  specs[#specs + 1] = { id = "err_retry", label = tr("Retry"), action = function() self:reload(true) end }
+
+  local detail_h = (#lines > 0) and (#lines * lh + common.round(12 * SCALE)) or 0
+  local card_h = pad_y * 2 + lh + common.round(10 * SCALE) + detail_h + btn_h + common.round(6 * SCALE)
   local cx = bx + math.floor((bw - card_w) / 2)
   local cy = by + math.floor((bh - card_h) / 2)
+
   draw_rounded_pill(cx, cy, card_w, card_h, common.round(10 * SCALE), style.background2, style.error)
-  local ty = cy + common.round(24 * SCALE)
-  common.draw_text(style.font, style.error, title, "center", cx + 16, ty, card_w - 32, style.font:get_height())
-  if detail and detail ~= "" then
-    common.draw_text(style.font, style.text, detail, "center", cx + 16, ty + common.round(34 * SCALE), card_w - 32, style.font:get_height() * 2)
+  local ty = cy + pad_y
+  common.draw_text(font, style.error, title, "center", cx + pad_x, ty, card_w - pad_x * 2, lh)
+  ty = ty + lh + common.round(10 * SCALE)
+
+  for _, ln in ipairs(lines) do
+    common.draw_text(font, style.text, ln, "center", cx + pad_x, ty, card_w - pad_x * 2, lh)
+    ty = ty + lh
   end
+
+  local total_bw = 0
+  for i, sp in ipairs(specs) do
+    sp.w = font:get_width(sp.label) + btn_pad * 2
+    total_bw = total_bw + sp.w + ((i > 1) and btn_gap or 0)
+  end
+  local btn_y = cy + card_h - pad_y - btn_h
+  local cur_x = cx + math.max(pad_x, math.floor((card_w - total_bw) / 2))
+  local buttons = {}
+  for _, sp in ipairs(specs) do
+    if cur_x + sp.w <= cx + card_w - pad_x then
+      buttons[#buttons + 1] = {
+        id = sp.id,
+        label = sp.label,
+        active = false,
+        disabled = false,
+        x = cur_x,
+        y = btn_y,
+        w = sp.w,
+        h = btn_h,
+        action = sp.action,
+      }
+      cur_x = cur_x + sp.w + btn_gap
+    end
+  end
+  self.error_buttons = buttons
+  draw_pill_buttons(buttons, self.hovered_err_btn_id)
 end
 
 function DocLensView:draw_exact_pages()
@@ -2055,6 +2455,7 @@ end
 
 function DocLensView:draw()
   self:draw_background(style.background)
+  self.error_buttons = {}
 
   local bx, by, bw, bh = self:get_content_bounds()
   if self.error_message then
@@ -2085,10 +2486,25 @@ function DocLensView:hit_toolbar_button(x, y)
   return nil
 end
 
+function DocLensView:hit_error_button(x, y)
+  if not self.error_message then return nil end
+  for _, b in ipairs(self.error_buttons or {}) do
+    if not b.disabled and x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
+      return b
+    end
+  end
+  return nil
+end
+
 function DocLensView:on_mouse_pressed(button, x, y, clicks)
   local btn = (button == "left") and self:hit_toolbar_button(x, y)
   if btn and btn.action then
     btn.action()
+    return true
+  end
+  local ebtn = (button == "left") and self:hit_error_button(x, y)
+  if ebtn and ebtn.action then
+    ebtn.action()
     return true
   end
   if y < self.position.y + self:toolbar_height() then
@@ -2116,9 +2532,19 @@ function DocLensView:on_mouse_moved(x, y, dx, dy)
     self.hovered_btn_id = new_hov
     core.redraw = true
   end
+  local ebtn = self:hit_error_button(x, y)
+  local new_ehov = ebtn and ebtn.id or nil
+  if new_ehov ~= self.hovered_err_btn_id then
+    self.hovered_err_btn_id = new_ehov
+    core.redraw = true
+  end
   if y < self.position.y + self:toolbar_height() and not (self.md_view and self.md_view.selecting) then
     self.cursor = new_hov and "hand" or "arrow"
     return true
+  end
+  if self.error_message then
+    self.cursor = new_ehov and "hand" or "arrow"
+    return DocLensView.super.on_mouse_moved(self, x, y, dx, dy)
   end
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
@@ -2133,6 +2559,10 @@ end
 function DocLensView:on_mouse_left()
   if self.hovered_btn_id then
     self.hovered_btn_id = nil
+    core.redraw = true
+  end
+  if self.hovered_err_btn_id then
+    self.hovered_err_btn_id = nil
     core.redraw = true
   end
   if self.md_view then

@@ -1,11 +1,13 @@
 -- mod-version:3
 local core = require "core"
 local common = require "core.common"
+local config = require "core.config"
 local json = require "core.json"
 
 local backend = {}
 
 backend.CACHE_SCHEMA_VERSION = 2
+backend.DEFAULT_DISK_CACHE_LIMIT_MB = 512
 
 local CACHE_ROOT = USERDIR .. PATHSEP .. "cache" .. PATHSEP .. "doclens"
 local HELPER_PS1 = USERDIR .. "/plugins/doclens/helpers/win_render.ps1"
@@ -129,9 +131,108 @@ local function rm_rf(dir)
   pcall(system.rmdir, dir)
 end
 
-function backend.clear_cache()
-  rm_rf(CACHE_ROOT)
-  common.mkdirp(CACHE_ROOT)
+local protected_cache_dirs = {}
+local last_touch_times = {}
+local last_prune_time = 0
+local prune_scheduled = false
+
+local function cache_dir_key(dir)
+  local norm = common.normalize_path(dir or "")
+  return (PLATFORM == "Windows") and norm:ulower() or norm
+end
+
+local function dir_size_bytes(path)
+  local info = path and system.get_file_info(path)
+  if not info then return 0 end
+  if info.type ~= "dir" then
+    return tonumber(info.size) or 0
+  end
+  local total = 0
+  for _, name in ipairs(system.list_dir(path) or {}) do
+    total = total + dir_size_bytes(path .. PATHSEP .. name)
+  end
+  return total
+end
+
+local function read_last_access(doc_cache)
+  local raw = nil
+  local fh = io.open(doc_cache .. PATHSEP .. ".last_access", "rb")
+  if fh then
+    raw = fh:read(64)
+    fh:close()
+  end
+  local ts = raw and tonumber(raw:match("(%d+%.?%d*)"))
+  if ts and ts > 0 then return ts end
+  local info = system.get_file_info(doc_cache)
+  return (info and tonumber(info.modified)) or 0
+end
+
+function backend.touch_cache_dir(doc_cache, force)
+  if not doc_cache or doc_cache == "" then return end
+  local k = cache_dir_key(doc_cache)
+  local now = os.time()
+  if not force and last_touch_times[k] and (now - last_touch_times[k]) < 30 then
+    return
+  end
+  common.mkdirp(doc_cache)
+  if atomic_write_file(doc_cache .. PATHSEP .. ".last_access", tostring(now)) then
+    last_touch_times[k] = now
+  end
+end
+
+function backend.retain_cache_dir(doc_path)
+  if not doc_path or doc_path == "" then return nil end
+  local doc_cache = backend.cache_dir_for(doc_path)
+  local k = cache_dir_key(doc_cache)
+  protected_cache_dirs[k] = (protected_cache_dirs[k] or 0) + 1
+  backend.touch_cache_dir(doc_cache, true)
+  return doc_cache
+end
+
+function backend.release_cache_dir(doc_path)
+  if not doc_path or doc_path == "" then return end
+  local doc_cache = backend.cache_dir_for(doc_path)
+  local k = cache_dir_key(doc_cache)
+  local n = (protected_cache_dirs[k] or 0) - 1
+  if n <= 0 then
+    protected_cache_dirs[k] = nil
+  else
+    protected_cache_dirs[k] = n
+  end
+end
+
+local function is_cache_dir_protected(doc_cache)
+  return (protected_cache_dirs[cache_dir_key(doc_cache)] or 0) > 0
+end
+
+local function is_stale_temp_name(name)
+  return name:match("^doclens_tmp_") ~= nil
+    or name:match("^%.tmp_") ~= nil
+    or name:match("^tmp_render_") ~= nil
+    or name:match("_job%.json$") ~= nil
+    or name:match("_result%.json$") ~= nil
+end
+
+local function clean_stale_temps_in_dir(dir)
+  local cleaned = 0
+  local info = system.get_file_info(dir)
+  if not info or info.type ~= "dir" then return 0 end
+  for _, name in ipairs(system.list_dir(dir) or {}) do
+    local p = dir .. PATHSEP .. name
+    local fi = system.get_file_info(p)
+    if fi then
+      if fi.type == "dir" then
+        if name:match("^pages_") or name:match("^zoom_cache") then
+          cleaned = cleaned + clean_stale_temps_in_dir(p)
+        end
+      elseif is_stale_temp_name(name) then
+        if pcall(os.remove, p) then
+          cleaned = cleaned + 1
+        end
+      end
+    end
+  end
+  return cleaned
 end
 
 local function scale_tag(scale, include_markup)
@@ -599,7 +700,7 @@ local function worker_send_and_await(payload, on_page, handle, timeout_ms)
       line = line:gsub("[\r\n]+$", "")
       if line ~= "" then
         local ok_j, msg = pcall(json.decode, line)
-        if ok_j and type(msg) == "table" and (msg.id == nil or msg.id == payload.id) then
+        if ok_j and type(msg) == "table" and msg.id == payload.id then
           if msg.event == "page" then
             if on_page and not (handle and handle.cancelled) then
               pcall(on_page, msg)
@@ -723,6 +824,198 @@ local function enqueue_worker_request(payload, opts, handle, callback)
   start_worker_pump()
 end
 
+function backend.release_pdf_handle(pdf_path)
+  if PLATFORM ~= "Windows" or not pdf_path or pdf_path == "" then return end
+  if not (pdf_worker.proc and pdf_worker.ready and pdf_worker.proc:running()) then return end
+  local norm = common.normalize_path(pdf_path)
+  enqueue_worker_request({
+    cmd = "close_pdf",
+    pdf_path = norm,
+  }, {
+    priority = "low",
+    coalesce_key = "close:" .. norm:ulower(),
+    timeout_ms = 5000,
+  }, nil, function() end)
+end
+
+local function release_worker_pdfs_in_dir(doc_cache)
+  for _, name in ipairs({ "exact.pdf", "exact_rev.pdf" }) do
+    local p = doc_cache .. PATHSEP .. name
+    local fi = system.get_file_info(p)
+    if fi and fi.type == "file" then
+      backend.release_pdf_handle(p)
+    end
+  end
+end
+
+function backend.get_disk_cache_stats()
+  local root_info = system.get_file_info(CACHE_ROOT)
+  local total_bytes = 0
+  local entries = {}
+  if root_info and root_info.type == "dir" then
+    for _, name in ipairs(system.list_dir(CACHE_ROOT) or {}) do
+      local dir = CACHE_ROOT .. PATHSEP .. name
+      local di = system.get_file_info(dir)
+      if di and di.type == "dir" then
+        local sz = dir_size_bytes(dir)
+        total_bytes = total_bytes + sz
+        entries[#entries + 1] = {
+          dir = dir,
+          name = name,
+          bytes = sz,
+          last_access = read_last_access(dir),
+          protected = is_cache_dir_protected(dir),
+        }
+      end
+    end
+  end
+  return {
+    root = CACHE_ROOT,
+    total_bytes = total_bytes,
+    dir_count = #entries,
+    entries = entries,
+  }
+end
+
+function backend.prune_disk_cache(max_bytes, opts)
+  opts = opts or {}
+  local cfg_mb = tonumber((config.plugins.doclens or {}).disk_cache_limit_mb) or backend.DEFAULT_DISK_CACHE_LIMIT_MB
+  local limit = tonumber(max_bytes) or (math.max(64, cfg_mb) * 1024 * 1024)
+  if not opts.allow_small then
+    limit = math.max(16 * 1024 * 1024, limit)
+  end
+
+  local root_info = system.get_file_info(CACHE_ROOT)
+  if not root_info or root_info.type ~= "dir" then
+    return { total_bytes = 0, freed_bytes = 0, pruned_dirs = 0, skipped_protected = 0, tmp_cleaned = 0 }
+  end
+
+  local tmp_cleaned = 0
+  local freed_bytes = 0
+  local pruned_dirs = 0
+
+  -- Phase A: clean stale temp files in unprotected directories
+  for _, name in ipairs(system.list_dir(CACHE_ROOT) or {}) do
+    local dir = CACHE_ROOT .. PATHSEP .. name
+    if not is_cache_dir_protected(dir) then
+      tmp_cleaned = tmp_cleaned + clean_stale_temps_in_dir(dir)
+    end
+  end
+
+  local stats = backend.get_disk_cache_stats()
+  local total = stats.total_bytes
+  if total <= limit then
+    return {
+      total_bytes = total,
+      freed_bytes = freed_bytes,
+      pruned_dirs = 0,
+      skipped_protected = 0,
+      tmp_cleaned = tmp_cleaned,
+    }
+  end
+
+  local skipped_protected = 0
+  local evictable = {}
+  for _, entry in ipairs(stats.entries) do
+    if entry.protected then
+      skipped_protected = skipped_protected + 1
+    else
+      evictable[#evictable + 1] = entry
+    end
+  end
+
+  table.sort(evictable, function(a, b)
+    if a.last_access == b.last_access then
+      return a.name < b.name
+    end
+    return a.last_access < b.last_access
+  end)
+
+  for _, entry in ipairs(evictable) do
+    if total <= limit then break end
+    release_worker_pdfs_in_dir(entry.dir)
+    rm_rf(entry.dir)
+    if not system.get_file_info(entry.dir) then
+      total = math.max(0, total - entry.bytes)
+      freed_bytes = freed_bytes + entry.bytes
+      pruned_dirs = pruned_dirs + 1
+      last_touch_times[cache_dir_key(entry.dir)] = nil
+    end
+  end
+
+  return {
+    total_bytes = total,
+    freed_bytes = freed_bytes,
+    pruned_dirs = pruned_dirs,
+    skipped_protected = skipped_protected,
+    tmp_cleaned = tmp_cleaned,
+  }
+end
+
+function backend.schedule_disk_prune(force)
+  local now = system.get_time()
+  if not force and (prune_scheduled or (now - last_prune_time) < 30) then
+    return
+  end
+  prune_scheduled = true
+  core.add_thread(function()
+    coroutine.yield(0.25)
+    prune_scheduled = false
+    last_prune_time = system.get_time()
+    pcall(backend.prune_disk_cache)
+  end)
+end
+
+function backend.clear_cache(opts)
+  opts = opts or {}
+  local force_all = opts.force_all == true
+  local stats = backend.get_disk_cache_stats()
+  local has_protected = false
+  if not force_all then
+    for _, entry in ipairs(stats.entries) do
+      if entry.protected then
+        has_protected = true
+        break
+      end
+    end
+  end
+
+  if force_all or not has_protected then
+    if pdf_worker.proc and not pdf_worker.busy and #pdf_worker.queue == 0 then
+      backend.shutdown_worker()
+    end
+    rm_rf(CACHE_ROOT)
+    common.mkdirp(CACHE_ROOT)
+    last_touch_times = {}
+    return { removed_dirs = stats.dir_count, skipped_active = 0, freed_bytes = stats.total_bytes }
+  end
+
+  local removed, skipped, freed = 0, 0, 0
+  for _, entry in ipairs(stats.entries) do
+    if entry.protected then
+      skipped = skipped + 1
+    else
+      release_worker_pdfs_in_dir(entry.dir)
+      rm_rf(entry.dir)
+      if not system.get_file_info(entry.dir) then
+        removed = removed + 1
+        freed = freed + entry.bytes
+        last_touch_times[cache_dir_key(entry.dir)] = nil
+      end
+    end
+  end
+  return { removed_dirs = removed, skipped_active = skipped, freed_bytes = freed }
+end
+
+local function yield_wait(sec)
+  local in_co = coroutine.running() ~= nil
+  if in_co and (not coroutine.isyieldable or coroutine.isyieldable()) then
+    coroutine.yield(sec)
+  else
+    system.sleep(sec)
+  end
+end
+
 local function wait_proc_cancellable(proc, timeout_ms, handle)
   if not proc then return nil, "no process" end
   if handle then handle.proc = proc end
@@ -735,7 +1028,7 @@ local function wait_proc_cancellable(proc, timeout_ms, handle)
       if handle then handle.proc = nil end
       return nil, "cancelled"
     end
-    local rc = proc:wait(100)
+    local rc = proc:wait(0)
     if rc ~= nil then
       if handle then handle.proc = nil end
       return rc
@@ -746,6 +1039,7 @@ local function wait_proc_cancellable(proc, timeout_ms, handle)
       if handle then handle.proc = nil end
       return nil, "timeout"
     end
+    yield_wait(0.02)
   end
 end
 
@@ -754,7 +1048,7 @@ local function find_unix_converter(pref)
   if pref == "libreoffice" or pref == "auto" then
     for _, t in ipairs(tools) do
       local proc = process.start({ "which", t })
-      if proc and proc:wait(3000) == 0 then
+      if proc and wait_proc_cancellable(proc, 3000, nil) == 0 then
         return t
       end
     end
@@ -955,6 +1249,7 @@ function backend.prepare_pdf(path, opts, callback)
     local cached = read_json(pdf_meta_file)
     if is_valid_pdf_meta(cached, sig, out_pdf, include_markup) then
       cached.cache_hit = true
+      backend.touch_cache_dir(doc_cache)
       if opts.on_progress then
         pcall(opts.on_progress, {
           event = "stage",
@@ -1122,6 +1417,8 @@ function backend.prepare_pdf(path, opts, callback)
         inspect_ms = res.inspect_ms,
       }
       write_json_atomic(pdf_meta_file, meta)
+      backend.touch_cache_dir(doc_cache, true)
+      backend.schedule_disk_prune()
       callback(meta)
     else
       callback(nil, err or (res and res.error) or "Exact Layout PDF preparation failed")
@@ -1201,6 +1498,7 @@ function backend.render_pages(pdf_path, doc_path, opts, callback)
   end
 
   if #missing_pages == 0 then
+    backend.touch_cache_dir(doc_cache)
     callback({ ok = true, cache_hit = true, pages = cached_hits })
     return handle
   end
@@ -1252,6 +1550,8 @@ function backend.render_pages(pdf_path, doc_path, opts, callback)
         for _, item in ipairs(res.pages or {}) do
           cached_hits[#cached_hits + 1] = item
         end
+        backend.touch_cache_dir(doc_cache)
+        backend.schedule_disk_prune()
         callback({
           ok = true,
           pages = cached_hits,
@@ -1305,6 +1605,8 @@ function backend.render_pages(pdf_path, doc_path, opts, callback)
       end
       if handle.cancelled then return end
       if #cached_hits > 0 then
+        backend.touch_cache_dir(doc_cache)
+        backend.schedule_disk_prune()
         callback({ ok = true, pages = cached_hits })
       else
         callback(nil, "Failed to render PDF pages")
@@ -1487,14 +1789,9 @@ function backend.rerender_pages(pdf_path, doc_path, page_numbers, target_width, 
   }, callback)
 end
 
----Convert legacy binary .doc to a cached .docx for Reading Mode, asynchronously via Office serial queue.
----@param path string
----@param opts? { backend?: string, force?: boolean, on_progress?: fun(ev:table) }
----@param callback fun(docx_path?: string, err?: string)
----@return table handle
-function backend.convert_doc_to_docx(path, opts, callback)
+local function convert_office_intermediate(path, opts, spec, callback)
   opts = opts or {}
-  local handle = create_handle("doc_to_docx")
+  local handle = create_handle(spec.handle_name)
   local sig = backend.file_fingerprint(path)
   if not sig then
     callback(nil, "File does not exist: " .. tostring(path))
@@ -1502,18 +1799,19 @@ function backend.convert_doc_to_docx(path, opts, callback)
   end
 
   local doc_cache = backend.cache_dir_for(path)
-  local out_docx = doc_cache .. PATHSEP .. "converted.docx"
-  local meta_file = doc_cache .. PATHSEP .. "docx_meta.json"
+  local out_file = doc_cache .. PATHSEP .. spec.out_filename
+  local meta_file = doc_cache .. PATHSEP .. spec.meta_filename
 
   if not opts.force then
     local cached = read_json(meta_file)
-    local info = system.get_file_info(out_docx)
+    local info = system.get_file_info(out_file)
     if cached and cached.ready == true
        and cached.schema_version == backend.CACHE_SCHEMA_VERSION
        and cached.signature == sig
        and info and info.type == "file" and (info.size or 0) > 0
     then
-      callback(out_docx)
+      backend.touch_cache_dir(doc_cache)
+      callback(out_file)
       return handle
     end
   end
@@ -1526,12 +1824,13 @@ function backend.convert_doc_to_docx(path, opts, callback)
     end
 
     if PLATFORM == "Windows" then
-      local ok_call, res, err = pcall(run_win_helper, {
-        action = "doc_to_docx",
+      local job = {
+        action = spec.win_action,
         input_path = path,
-        out_docx = out_docx,
         backend = opts.backend or "auto",
-      }, {
+      }
+      job[spec.win_out_key] = out_file
+      local ok_call, res, err = pcall(run_win_helper, job, {
         job_dir = doc_cache,
         timeout_ms = opts.timeout_ms,
         on_progress = opts.on_progress,
@@ -1543,24 +1842,26 @@ function backend.convert_doc_to_docx(path, opts, callback)
           ready = true,
           schema_version = backend.CACHE_SCHEMA_VERSION,
           signature = sig,
-          docx_path = out_docx,
+          output_path = out_file,
           backend = res.backend,
         })
-        callback(out_docx)
+        backend.touch_cache_dir(doc_cache, true)
+        backend.schedule_disk_prune()
+        callback(out_file)
       else
-        callback(nil, (not ok_call and tostring(res)) or err or "Failed to convert .doc to .docx")
+        callback(nil, (not ok_call and tostring(res)) or err or spec.fail_msg)
       end
     else
       local soffice = find_unix_converter(opts.backend or "auto")
       if not soffice then
         release_office_slot(handle)
-        callback(nil, "LibreOffice (soffice) is required to convert legacy .doc files.")
+        callback(nil, "LibreOffice (soffice) is required to convert " .. spec.unix_fmt .. " files.")
         return
       end
-      local tmp_dir = doc_cache .. PATHSEP .. "lo_" .. next_id("doc")
+      local tmp_dir = doc_cache .. PATHSEP .. spec.tmp_prefix .. "_" .. next_id("conv")
       common.mkdirp(tmp_dir)
       local p = process.start({
-        soffice, "--headless", "--norestore", "--convert-to", "docx", "--outdir", tmp_dir, path
+        soffice, "--headless", "--norestore", "--convert-to", spec.unix_fmt, "--outdir", tmp_dir, path
       })
       local rc = p and wait_proc_cancellable(p, 120000, handle)
       release_office_slot(handle)
@@ -1570,36 +1871,75 @@ function backend.convert_doc_to_docx(path, opts, callback)
       end
       if rc == 0 then
         local produced
+        local pat = "%." .. spec.unix_fmt .. "$"
         for _, name in ipairs(system.list_dir(tmp_dir) or {}) do
-          if name:lower():match("%.docx$") then
+          if name:lower():match(pat) then
             produced = tmp_dir .. PATHSEP .. name
             break
           end
         end
         if produced then
-          pcall(os.remove, out_docx)
-          os.rename(produced, out_docx)
+          pcall(os.remove, out_file)
+          os.rename(produced, out_file)
         end
         rm_rf(tmp_dir)
-        local finfo = system.get_file_info(out_docx)
+        local finfo = system.get_file_info(out_file)
         if finfo and finfo.type == "file" and (finfo.size or 0) > 0 then
           write_json_atomic(meta_file, {
             ready = true,
             schema_version = backend.CACHE_SCHEMA_VERSION,
             signature = sig,
-            docx_path = out_docx,
+            output_path = out_file,
           })
-          callback(out_docx)
+          backend.touch_cache_dir(doc_cache, true)
+          backend.schedule_disk_prune()
+          callback(out_file)
           return
         end
       else
         rm_rf(tmp_dir)
       end
-      callback(nil, "LibreOffice .doc to .docx conversion failed.")
+      callback(nil, "LibreOffice conversion to ." .. spec.unix_fmt .. " failed.")
     end
   end)
 
   return handle
+end
+
+---Convert legacy/non-OOXML document (.doc, .dot, .rtf, .odt, .wps, .wpt) to a cached .docx for Reading Mode.
+---@param path string
+---@param opts? { backend?: string, force?: boolean, on_progress?: fun(ev:table) }
+---@param callback fun(docx_path?: string, err?: string)
+---@return table handle
+function backend.convert_doc_to_docx(path, opts, callback)
+  return convert_office_intermediate(path, opts, {
+    handle_name = "doc_to_docx",
+    out_filename = "converted.docx",
+    meta_filename = "docx_meta.json",
+    win_action = "doc_to_docx",
+    win_out_key = "out_docx",
+    unix_fmt = "docx",
+    tmp_prefix = "lo_doc",
+    fail_msg = "Failed to convert document to .docx",
+  }, callback)
+end
+
+---Convert legacy/ODF presentation (.ppt, .pps, .odp) to a cached .pptx for Reading Mode.
+---@param path string
+---@param opts? { backend?: string, force?: boolean, on_progress?: fun(ev:table) }
+---@param callback fun(pptx_path?: string, err?: string)
+---@return table handle
+function backend.convert_pres_to_pptx(path, opts, callback)
+  return convert_office_intermediate(path, opts, {
+    handle_name = "pres_to_pptx",
+    out_filename = "converted.pptx",
+    meta_filename = "pptx_meta.json",
+    win_action = "pres_to_pptx",
+    win_out_key = "out_pptx",
+    unix_fmt = "pptx",
+    tmp_prefix = "lo_pres",
+    fail_msg = "Failed to convert presentation to .pptx",
+  }, callback)
 end
 
 return backend

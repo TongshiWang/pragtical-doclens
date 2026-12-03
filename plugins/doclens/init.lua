@@ -22,8 +22,11 @@ config.plugins.doclens = common.merge({
   exact_backend = "auto",
   render_scale = "1.5",
   canvas_memory_budget_mb = "128",
+  global_canvas_memory_budget_mb = "256",
+  disk_cache_limit_mb = "512",
   auto_reload = true,
   handle_pdf = true,
+  handle_presentations = true,
 }, config.plugins.doclens)
 
 local cfg = config.plugins.doclens
@@ -62,7 +65,7 @@ end
 ---@param source? '"internal"'|'"os"'
 ---@return '"reading"'|'"exact"'
 local function resolve_open_mode(path, source)
-  local _, ext = DocLensView.is_supported(path, true)
+  local _, ext = DocLensView.is_supported(path, true, true)
   if ext == "pdf" then
     return "exact"
   end
@@ -147,7 +150,7 @@ end
 
 host_compat.install({
   is_enabled = function() return cfg.enabled == true end,
-  is_supported = function(filename) return DocLensView.is_supported(filename, cfg.handle_pdf) end,
+  is_supported = function(filename) return DocLensView.is_supported(filename, cfg.handle_pdf, cfg.handle_presentations) end,
   open_document = open_document,
   consume_cli_os_flag = consume_cli_os_flag,
   to_abs_normalized = to_abs_normalized,
@@ -190,6 +193,12 @@ command.add(active_doclens, {
   ["doclens:open-external"] = function(v)
     if v.path then common.open_in_system(v.path) end
   end,
+  ["doclens:open-with"] = function(v)
+    if v.path then DocLensView.open_with_other_app(v.path) end
+  end,
+  ["doclens:reveal-in-folder"] = function(v)
+    if v.path then DocLensView.reveal_in_folder(v.path) end
+  end,
 })
 
 command.add(function()
@@ -202,8 +211,12 @@ end, {
 
 command.add(nil, {
   ["doclens:clear-cache"] = function()
-    exact_backend.clear_cache()
-    core.log("DocLens cache cleared.")
+    local res = exact_backend.clear_cache() or {}
+    if (res.skipped_active or 0) > 0 then
+      core.log("DocLens cache cleared (%d removed, %d open tab(s) kept).", res.removed_dirs or 0, res.skipped_active)
+    else
+      core.log("DocLens cache cleared (%d entries removed).", res.removed_dirs or 0)
+    end
   end,
 })
 
@@ -234,6 +247,8 @@ if core.menu_view and core.menu_view.register then
         { id = "dl-zoom-in", text = "Zoom In", command = "doclens:zoom-in" },
         { id = "dl-zoom-out", text = "Zoom Out", command = "doclens:zoom-out" },
         MenuView.DIVIDER,
+        { id = "dl-open-with", text = "Open With Other App...", command = "doclens:open-with" },
+        { id = "dl-reveal", text = "Show in Folder", command = "doclens:reveal-in-folder" },
         { id = "dl-clear-cache", text = "Clear DocLens Cache", command = "doclens:clear-cache" },
       }
     }
@@ -249,7 +264,7 @@ if config.plugins.treeview ~= false then
       local item = TreeView:get_context_item()
       if (core.active_view == TreeView or tv_menu.show_context_menu)
          and item and item.type == "file"
-         and DocLensView.is_supported(item.abs_filename, false)
+         and DocLensView.is_supported(item.abs_filename, false, cfg.handle_presentations)
       then
         return item
       end
@@ -282,14 +297,33 @@ if core.status_view and core.status_view.add_item then
       if not (v and v:is(DocLensView)) then return {} end
       local mode_label = v.is_pdf and "PDF" or (v.mode == "exact" and "Exact Layout" or "Reading Mode")
       if v.mode == "exact" and v.exact_ready and #v.exact_pages > 0 then
+        local count_fmt = v.is_presentation and "Slide %d/%d" or "Page %d/%d"
+        if v.is_presentation then
+          return {
+            style.font, style.accent, mode_label,
+            style.text, StatusView.separator,
+            string.format(count_fmt, v.current_page or 1, #v.exact_pages),
+            StatusView.separator,
+            v.exact_backend_used or "auto",
+            StatusView.separator,
+            "Static · Notes in Reading",
+          }
+        end
         return {
           style.font, style.accent, mode_label,
           style.text, StatusView.separator,
-          string.format("Page %d/%d", v.current_page or 1, #v.exact_pages),
+          string.format(count_fmt, v.current_page or 1, #v.exact_pages),
           StatusView.separator,
           v.exact_backend_used or "auto",
         }
       elseif v.mode == "reading" and v.parse_stats then
+        if v.is_presentation then
+          return {
+            style.font, style.accent, mode_label,
+            style.text, StatusView.separator,
+            string.format("%d slides · %d notes", v.parse_stats.slides or 0, v.parse_stats.notes or 0),
+          }
+        end
         return {
           style.font, style.accent, mode_label,
           style.text, StatusView.separator,
@@ -309,14 +343,14 @@ config.plugins.doclens.config_spec = {
   name = "DocLens",
   {
     label = "Enable DocLens Viewer",
-    description = "Open Word (.docx / .doc) documents inside dual-mode DocLens tabs.",
+    description = "Open Office documents (.docx/.doc/.rtf/.odt), slides (.pptx/.ppt/.ppsx/.odp), and PDFs inside dual-mode DocLens tabs.",
     path = "enabled",
     type = "toggle",
     default = true,
   },
   {
     label = "Default View Mode",
-    description = "Choose which mode launches by default when opening a Word document.",
+    description = "Choose which mode launches by default when opening a document or presentation.",
     path = "default_mode",
     type = "selection",
     default = "reading",
@@ -348,13 +382,13 @@ config.plugins.doclens.config_spec = {
   },
   {
     label = "Exact Layout Backend",
-    description = "Engine used to render high-fidelity Word layout pages.",
+    description = "Engine used to render high-fidelity layout pages (Word / PowerPoint / WPS / LibreOffice).",
     path = "exact_backend",
     type = "selection",
     default = "auto",
     values = {
-      { "Auto (Word -> WPS -> LibreOffice)", "auto" },
-      { "Microsoft Word (Local COM)", "word" },
+      { "Auto (Office -> WPS -> LibreOffice)", "auto" },
+      { "Microsoft Office (Word / PowerPoint COM)", "word" },
       { "WPS Office (Local COM)", "wps" },
       { "LibreOffice (Cross-Platform)", "libreoffice" },
     },
@@ -373,7 +407,7 @@ config.plugins.doclens.config_spec = {
   },
   {
     label = "Exact Mode Canvas Memory Budget",
-    description = "Maximum decoded page bitmap memory kept in RAM before LRU eviction (MiB).",
+    description = "Maximum decoded page bitmap memory kept per tab before LRU eviction (MiB).",
     path = "canvas_memory_budget_mb",
     type = "selection",
     default = "128",
@@ -385,8 +419,34 @@ config.plugins.doclens.config_spec = {
     },
   },
   {
+    label = "Global Canvas Memory Budget (All Tabs)",
+    description = "Shared RAM cap across all open DocLens tabs; background tabs are evicted first and restored from disk PNGs.",
+    path = "global_canvas_memory_budget_mb",
+    type = "selection",
+    default = "256",
+    values = {
+      { "128 MiB (Compact)", "128" },
+      { "256 MiB (Recommended)", "256" },
+      { "512 MiB (Multi-Tab Heavy)", "512" },
+      { "1024 MiB (Workstation)", "1024" },
+    },
+  },
+  {
+    label = "Disk Cache Size Limit",
+    description = "Maximum disk space for cached converted PDFs and rendered pages before pruning oldest closed documents.",
+    path = "disk_cache_limit_mb",
+    type = "selection",
+    default = "512",
+    values = {
+      { "256 MiB (Minimal)", "256" },
+      { "512 MiB (Default)", "512" },
+      { "1024 MiB (1 GiB)", "1024" },
+      { "2048 MiB (2 GiB)", "2048" },
+    },
+  },
+  {
     label = "Auto Reload Modified Documents",
-    description = "Automatically refresh preview when the underlying .docx / .doc / .pdf changes on disk.",
+    description = "Automatically refresh preview when the underlying document changes on disk.",
     path = "auto_reload",
     type = "toggle",
     default = true,
@@ -398,7 +458,19 @@ config.plugins.doclens.config_spec = {
     type = "toggle",
     default = true,
   },
+  {
+    label = "Handle Presentations (.pptx / .ppt / .ppsx / .odp)",
+    description = "Open PowerPoint and ODP slide decks inside dual-mode DocLens tabs.",
+    path = "handle_presentations",
+    type = "toggle",
+    default = true,
+  },
 }
+
+core.add_thread(function()
+  coroutine.yield(3.0)
+  pcall(exact_backend.prune_disk_cache)
+end)
 
 return {
   View = DocLensView,

@@ -412,6 +412,10 @@ function parser.unzip(docx_path, out_dir, limits)
     return false, "Security check failed: " .. tostring(ins_err)
   end
 
+  if PLATFORM == "Windows" then
+    out_dir = (out_dir:gsub("/", "\\"))
+  end
+
   local parent = common.dirname(out_dir)
   if parent then common.mkdirp(parent) end
 
@@ -426,7 +430,8 @@ function parser.unzip(docx_path, out_dir, limits)
 
   local cmd
   if PLATFORM == "Windows" then
-    cmd = { "tar", "-xf", docx_path, "-C", tmp_dir }
+    local win_src = docx_path:gsub("/", "\\")
+    cmd = { "tar", "-xf", win_src, "-C", tmp_dir }
   else
     cmd = { "unzip", "-oq", docx_path, "-d", tmp_dir }
   end
@@ -439,7 +444,27 @@ function parser.unzip(docx_path, out_dir, limits)
     rm_rf(tmp_dir)
     return false, err or "failed to spawn archive extractor"
   end
-  local rc = proc:wait(process.WAIT_INFINITE)
+  local timeout_sec = (limits and tonumber(limits.timeout_sec)) or 30
+  local deadline = system.get_time() + timeout_sec
+  local rc
+  while true do
+    rc = proc:wait(0)
+    if rc ~= nil then
+      break
+    end
+    if system.get_time() >= deadline then
+      pcall(proc.kill, proc)
+      pcall(proc.wait, proc, 500)
+      rm_rf(tmp_dir)
+      return false, "archive extraction timed out"
+    end
+    local in_co = coroutine.running() ~= nil
+    if in_co and (not coroutine.isyieldable or coroutine.isyieldable()) then
+      coroutine.yield(0.01)
+    else
+      system.sleep(0.01)
+    end
+  end
   if rc ~= 0 then
     local stderr = proc.stderr and proc.stderr:read("all") or ""
     rm_rf(tmp_dir)
@@ -1361,5 +1386,13 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
     stats = stats,
   }
 end
+
+parser.read_file = read_file
+parser.parse_xml = parse_xml
+parser.parse_rels = parse_rels
+parser.find_child = find_child
+parser.find_children = find_children
+parser.first_descendant = first_descendant
+parser.trim = trim
 
 return parser

@@ -3,7 +3,10 @@
 Removes the DocLens plugin from your Pragtical USERDIR.
 #>
 [CmdletBinding()]
-param([string]$UserDir)
+param(
+  [string]$UserDir,
+  [switch]$PurgeCache
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -22,6 +25,16 @@ if (Test-Path -LiteralPath $destPlugin) {
   Write-Host "Removed $destPlugin"
 } else {
   Write-Host "Not found: $destPlugin"
+}
+
+$cacheDir = Join-Path $UserDir 'cache\doclens'
+if ($PurgeCache) {
+  if (Test-Path -LiteralPath $cacheDir) {
+    Remove-Item -LiteralPath $cacheDir -Recurse -Force
+    Write-Host "Removed cache $cacheDir"
+  }
+} elseif (Test-Path -LiteralPath $cacheDir) {
+  Write-Host "Note: cached documents remain at $cacheDir (pass -PurgeCache to delete them)."
 }
 
 Write-Host "Restart Pragtical to finish uninstalling."
