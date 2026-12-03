@@ -136,6 +136,7 @@ function DocLensView:new(path, opts)
   -- Live progress state
   self.progress_pct = 0
   self.display_progress = 0
+  self.progress_indeterminate = false
   self.progress_stage = ""
   self.progress_page = 0
   self.progress_total = 0
@@ -153,6 +154,7 @@ function DocLensView:new(path, opts)
   -- Exact layout mode state
   self.exact_pages = {}
   self.exact_pages_map = {}
+  self.exact_pdf_path = self.is_pdf and self.path or nil
   self.exact_backend_used = nil
   self.exact_cache_hit = false
   self.exact_ready = false
@@ -162,6 +164,9 @@ function DocLensView:new(path, opts)
   self.exact_content_h = 0
   self.current_page = 1
   self.pending_scroll_ratio = nil
+  self.hd_rerender_due = nil
+  self.hd_rerender_inflight = false
+  self.hd_rerender_gen = 0
 
   -- Toolbar interaction state
   self.toolbar_buttons = {}
@@ -436,7 +441,7 @@ function DocLensView:describe_progress_stage(stage)
   if stage == "starting" then
     return tr("Launching Office engine...")
   elseif stage == "exporting_pdf" then
-    return tr("Exporting high-fidelity PDF...")
+    return tr("Waiting for Office to export original PDF (first launch ~3-5s)...")
   elseif stage == "pdf_ready" or stage == "rendering_pages" then
     if (self.progress_total or 0) > 0 then
       return string.format("%s %d / %d", tr("Rendering page"), math.max(1, self.progress_page or 0), self.progress_total)
@@ -455,9 +460,13 @@ function DocLensView:load_exact_mode(force)
   self.exact_ready = false
   self.exact_pages = {}
   self.exact_pages_map = {}
+  self.hd_rerender_due = nil
+  self.hd_rerender_inflight = false
+  self.hd_rerender_gen = self.hd_rerender_gen + 1
 
-  self.progress_pct = 5
-  self.display_progress = 5
+  self.progress_pct = 0
+  self.display_progress = 0
+  self.progress_indeterminate = not self.is_pdf
   self.progress_stage = self.is_pdf and "pdf_ready" or "starting"
   self.progress_page = 0
   self.progress_total = 0
@@ -475,15 +484,18 @@ function DocLensView:load_exact_mode(force)
     on_progress = function(ev)
       if self.load_generation ~= gen then return end
       if ev.stage then self.progress_stage = ev.stage end
+      if ev.indeterminate ~= nil then self.progress_indeterminate = ev.indeterminate end
       if ev.backend then self.exact_backend_used = ev.backend end
+      if ev.pdf_path then self.exact_pdf_path = ev.pdf_path end
       if ev.page_count then self.progress_total = ev.page_count end
       if ev.page then self.progress_page = math.max(self.progress_page or 0, ev.page) end
-      if ev.percent then self.progress_pct = math.max(self.progress_pct or 0, ev.percent) end
+      if ev.percent ~= nil then self.progress_pct = math.max(self.progress_pct or 0, ev.percent) end
       self.loading_message = self:describe_progress_stage(self.progress_stage)
       core.redraw = true
     end,
     on_page = function(ev)
       if self.load_generation ~= gen then return end
+      self.progress_indeterminate = false
       if self:upsert_exact_page(ev.page, ev.path) then
         self.exact_ready = true
         self.loading = false
@@ -497,6 +509,7 @@ function DocLensView:load_exact_mode(force)
   }, function(res, err)
     if self.load_generation ~= gen then return end
     self.bg_rendering = false
+    self.progress_indeterminate = false
     self.progress_pct = 100
     self.display_progress = 100
     if not res then
@@ -510,6 +523,7 @@ function DocLensView:load_exact_mode(force)
 
     self.exact_backend_used = res.backend
     self.exact_cache_hit = res.cache_hit == true
+    if res.pdf_path then self.exact_pdf_path = res.pdf_path end
 
     core.add_thread(function()
       for _, pinfo in ipairs(res.pages or {}) do
@@ -651,18 +665,84 @@ end
 
 function DocLensView:ensure_page_scaled(p)
   local tw, th = p.target_w or p.orig_w, p.target_h or p.orig_h
-  if p.scaled_image and p.scaled_w == tw and p.scaled_h == th then
+  local src = (p.hd_image and (p.hd_w or 0) > (p.orig_w or 0)) and p.hd_image or p.image
+  local src_w = (src == p.hd_image) and p.hd_w or p.orig_w
+  local src_h = (src == p.hd_image) and p.hd_h or p.orig_h
+
+  if self.exact_pdf_path and not self.bg_rendering and tw > src_w * 1.15 and src_w < 3100 and not self.hd_rerender_inflight then
+    self.hd_rerender_due = self.hd_rerender_due or (system.get_time() + 0.20)
+  end
+
+  if p.scaled_image and p.scaled_w == tw and p.scaled_h == th and p.scaled_src == src then
     return p.scaled_image
   end
-  if tw == p.orig_w and th == p.orig_h then
-    p.scaled_image = p.image
+  if tw == src_w and th == src_h then
+    p.scaled_image = src
   else
-    local ok_s, scaled = pcall(function() return p.image:scaled(tw, th, "linear") end)
-    p.scaled_image = (ok_s and scaled) or p.image:scaled(tw, th, "nearest")
+    local ok_s, scaled = pcall(function() return src:scaled(tw, th, "linear") end)
+    p.scaled_image = (ok_s and scaled) or src:scaled(tw, th, "nearest")
   end
   p.scaled_w = tw
   p.scaled_h = th
+  p.scaled_src = src
   return p.scaled_image
+end
+
+function DocLensView:trigger_hd_rerender()
+  self.hd_rerender_due = nil
+  if self.mode ~= "exact" or not self.exact_pdf_path or self.bg_rendering or self.hd_rerender_inflight then
+    return
+  end
+  local _, _, _, bh = self:get_content_bounds()
+  local view_h = math.max(200, bh)
+  local needed = {}
+  local max_tw = 0
+  for _, p in ipairs(self.exact_pages) do
+    local tw = p.target_w or p.orig_w
+    local th = p.target_h or p.orig_h
+    local p_top = p.y_offset
+    local p_bot = p_top + th
+    if p_bot >= self.scroll.y - 120 and p_top <= self.scroll.y + view_h + 120 then
+      local cur_w = (p.hd_image and p.hd_w) or p.orig_w
+      if tw > cur_w * 1.15 and cur_w < 3100 then
+        needed[#needed + 1] = p.index
+        if tw > max_tw then max_tw = tw end
+      end
+    end
+  end
+  if #needed == 0 then return end
+
+  local lgen = self.load_generation
+  local rgen = self.hd_rerender_gen + 1
+  self.hd_rerender_gen = rgen
+  self.hd_rerender_inflight = true
+  core.redraw = true
+
+  exact_backend.rerender_pages(self.exact_pdf_path, self.path, needed, math.min(3200, max_tw), function(res)
+    if self.load_generation ~= lgen then return end
+    if self.hd_rerender_gen ~= rgen then
+      self.hd_rerender_inflight = false
+      self.hd_rerender_due = system.get_time() + 0.05
+      return
+    end
+    self.hd_rerender_inflight = false
+    if res and res.ok then
+      for _, item in ipairs(res.pages or {}) do
+        local p = self.exact_pages_map[item.page]
+        if p and item.path then
+          local img = canvas.load_image(item.path)
+          if img then
+            local iw, ih = img:get_size()
+            p.hd_image = img
+            p.hd_w = iw
+            p.hd_h = ih
+            p.scaled_image = nil
+          end
+        end
+      end
+    end
+    core.redraw = true
+  end)
 end
 
 function DocLensView:zoom_in()
@@ -674,6 +754,8 @@ function DocLensView:zoom_in()
   end
   self.zoom_mode = "fixed"
   self.zoom_scale = common.clamp(common.round((self.zoom_scale + 0.15) * 100) / 100, 0.5, 3.0)
+  self.hd_rerender_gen = self.hd_rerender_gen + 1
+  self.hd_rerender_due = system.get_time() + 0.20
   self:layout_exact_pages()
   core.redraw = true
 end
@@ -687,6 +769,8 @@ function DocLensView:zoom_out()
   end
   self.zoom_mode = "fixed"
   self.zoom_scale = common.clamp(common.round((self.zoom_scale - 0.15) * 100) / 100, 0.5, 3.0)
+  self.hd_rerender_gen = self.hd_rerender_gen + 1
+  self.hd_rerender_due = system.get_time() + 0.20
   self:layout_exact_pages()
   core.redraw = true
 end
@@ -695,6 +779,14 @@ function DocLensView:zoom_fit()
   if self.mode ~= "exact" then return end
   self.zoom_mode = "fit"
   self.zoom_scale = 1.0
+  self.hd_rerender_gen = self.hd_rerender_gen + 1
+  self.hd_rerender_due = nil
+  for _, p in ipairs(self.exact_pages) do
+    p.hd_image = nil
+    p.hd_w = nil
+    p.hd_h = nil
+    p.scaled_image = nil
+  end
   self:layout_exact_pages()
   core.redraw = true
 end
@@ -754,19 +846,20 @@ end
 function DocLensView:update()
   DocLensView.super.update(self)
 
-  -- Smooth asymptotic progress animation while Office/WinRT runs
+  -- Honest two-stage progress animation (smooth marquee when indeterminate; true % when deterministic)
   if self.loading or self.bg_rendering then
-    local target = self.progress_pct or 0
-    if self.progress_stage == "starting" or self.progress_stage == "exporting_pdf" then
-      local elapsed = math.max(0, system.get_time() - (self.progress_start_time or system.get_time()))
-      local creep = 22 + 24 * (1 - math.exp(-elapsed / 3.5))
-      target = math.max(target, creep)
+    if not self.progress_indeterminate then
+      local target = self.progress_pct or 0
+      local prev = self.display_progress or 0
+      local next_val = prev + (target - prev) * 0.25
+      if math.abs(target - next_val) < 0.2 then next_val = target end
+      self.display_progress = common.clamp(next_val, 0, 100)
     end
-    local prev = self.display_progress or 0
-    local next_val = prev + (target - prev) * 0.25
-    if math.abs(target - next_val) < 0.2 then next_val = target end
-    self.display_progress = common.clamp(next_val, 0, 100)
     core.redraw = true
+  end
+
+  if self.mode == "exact" and self.hd_rerender_due and system.get_time() >= self.hd_rerender_due then
+    self:trigger_hd_rerender()
   end
 
   local cfg = self:get_config()
@@ -907,10 +1000,13 @@ function DocLensView:draw_toolbar()
   local info_text
   if self.bg_rendering and self.exact_ready then
     local tot = (self.progress_total or 0) > 0 and self.progress_total or #self.exact_pages
-    info_text = string.format("%d / %d  (%s %d%%)", self.current_page or 1, tot, tr("Rendering page"), common.round(self.display_progress or 50))
+    info_text = string.format("%d / %d  (%s %d%%)", self.current_page or 1, tot, tr("Rendering page"), common.round(self.display_progress or 0))
   elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     local zoom_pct = (self.zoom_mode == "fit") and tr("Fit") or string.format("%d%%", common.round(self.zoom_scale * 100))
     info_text = string.format("%d / %d  (%s)", self.current_page or 1, #self.exact_pages, zoom_pct)
+    if self.hd_rerender_inflight then
+      info_text = info_text .. " · " .. tr("HD")
+    end
   end
 
   if info_text then
@@ -948,20 +1044,28 @@ function DocLensView:draw_progress_card()
   local fname = self.path and (self.path:match("([^/\\]+)$") or "") or ""
 
   local title = self.loading_message or tr("Loading...")
-  common.draw_text(style.font, style.text, title, "left", cx + pad, cy + pad, inner_w - common.round(56 * SCALE), style.font:get_height())
-  common.draw_text(style.font, style.accent, string.format("%d%%", pct), "right", cx + pad, cy + pad, inner_w, style.font:get_height())
+  local right_badge = self.progress_indeterminate and string.format("%.1fs", elapsed) or string.format("%d%%", pct)
+  common.draw_text(style.font, style.text, title, "left", cx + pad, cy + pad, inner_w - common.round(64 * SCALE), style.font:get_height())
+  common.draw_text(style.font, style.accent, right_badge, "right", cx + pad, cy + pad, inner_w, style.font:get_height())
 
-  local sub = string.format("%s  ·  %.1fs", fname, elapsed)
+  local sub = self.progress_indeterminate and fname or string.format("%s  ·  %.1fs", fname, elapsed)
   common.draw_text(style.font, style.dim, sub, "left", cx + pad, cy + pad + common.round(26 * SCALE), inner_w, style.font:get_height())
 
-  -- Progress track & animated fill
+  -- Honest two-stage track: sliding marquee while indeterminate; exact % fill once rendering pages
   local bar_y = cy + pad + common.round(58 * SCALE)
   local bar_h = common.round(10 * SCALE)
   local bar_r = common.round(5 * SCALE)
   draw_rounded_pill(cx + pad, bar_y, inner_w, bar_h, bar_r, style.background, style.divider)
-  local fill_w = math.floor(inner_w * pct / 100)
-  if fill_w > 4 then
-    draw_rounded_pill(cx + pad, bar_y, fill_w, bar_h, bar_r, style.accent, nil)
+  if self.progress_indeterminate then
+    local seg_w = math.max(common.round(48 * SCALE), math.floor(inner_w * 0.32))
+    local travel = math.max(0, inner_w - seg_w)
+    local t = (1 - math.cos(elapsed * 2.8)) * 0.5
+    draw_rounded_pill(cx + pad + math.floor(travel * t), bar_y, seg_w, bar_h, bar_r, style.accent, nil)
+  else
+    local fill_w = math.floor(inner_w * pct / 100)
+    if fill_w > 4 then
+      draw_rounded_pill(cx + pad, bar_y, fill_w, bar_h, bar_r, style.accent, nil)
+    end
   end
 
   if not self.is_pdf then

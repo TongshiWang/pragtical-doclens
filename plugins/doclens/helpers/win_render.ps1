@@ -7,6 +7,8 @@ param(
   [string]$OutDocx,
   [string]$PagesDir,
   [double]$Scale = 1.5,
+  [int[]]$PageNumbers,
+  [int]$TargetWidth = 0,
   [string]$Backend = 'auto'
 )
 
@@ -16,14 +18,16 @@ $ErrorActionPreference = 'Stop'
 if ($JobFile) {
   $jobRaw = [System.IO.File]::ReadAllText($JobFile, [System.Text.Encoding]::UTF8)
   $job = $jobRaw | ConvertFrom-Json
-  if ($job.action)      { $Action = [string]$job.action }
-  if ($job.input_path)  { $InputPath = [string]$job.input_path }
-  if ($job.out_pdf)     { $OutPdf = [string]$job.out_pdf }
-  if ($job.out_docx)    { $OutDocx = [string]$job.out_docx }
-  if ($job.pages_dir)   { $PagesDir = [string]$job.pages_dir }
-  if ($job.scale)       { $Scale = [double]$job.scale }
-  if ($job.backend)     { $Backend = [string]$job.backend }
-  if ($job.result_file) { $ResultFile = [string]$job.result_file }
+  if ($job.action)       { $Action = [string]$job.action }
+  if ($job.input_path)   { $InputPath = [string]$job.input_path }
+  if ($job.out_pdf)      { $OutPdf = [string]$job.out_pdf }
+  if ($job.out_docx)     { $OutDocx = [string]$job.out_docx }
+  if ($job.pages_dir)    { $PagesDir = [string]$job.pages_dir }
+  if ($job.scale)        { $Scale = [double]$job.scale }
+  if ($job.pages)        { $PageNumbers = @($job.pages | ForEach-Object { [int]$_ }) }
+  if ($job.target_width) { $TargetWidth = [int]$job.target_width }
+  if ($job.backend)      { $Backend = [string]$job.backend }
+  if ($job.result_file)  { $ResultFile = [string]$job.result_file }
 }
 
 function Emit-Event {
@@ -118,19 +122,19 @@ function Invoke-OfficeComExport {
     try { $app.ScreenUpdating = $false } catch {}
     try { $app.AutomationSecurity = 3 } catch {}
 
-    Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; percent = 22 })
+    Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true })
 
     $docs = $app.Documents
     $doc = $docs.Open($SrcPath, $false, $true, $false)
     if ($Kind -eq 1) {
-      # On-screen optimization + disable structure tags/doc properties/bitmap fonts for faster PDF export
+      # High-fidelity print quality (wdExportOptimizeForPrint = 0), skipping heavy doc structure tags/properties
       try {
-        $doc.ExportAsFixedFormat($DestPath, 17, $false, 1, 0, 1, 1, 0, $false, $false, 0, $false, $false, $false)
-        $script:ExportModeTag = 'fast_onscreen'
+        $doc.ExportAsFixedFormat($DestPath, 17, $false, 0, 0, 1, 1, 0, $false, $false, 0, $false, $false, $false)
+        $script:ExportModeTag = 'print_fast'
       } catch {
         try {
-          $doc.ExportAsFixedFormat($DestPath, 17, $false, 1)
-          $script:ExportModeTag = 'short_export'
+          $doc.ExportAsFixedFormat($DestPath, 17, $false, 0)
+          $script:ExportModeTag = 'print_short'
         } catch {
           $doc.SaveAs2($DestPath, 17)
           $script:ExportModeTag = 'save_as2'
@@ -221,7 +225,7 @@ function Convert-Document {
       $soffice = Find-LibreOffice
       if ($soffice) {
         try {
-          Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; percent = 22 })
+          Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true })
           $fmt = if ($Kind -eq 1) { 'pdf' } else { 'docx' }
           $outDir = Split-Path -Parent $DestPath
           $tmpOutDir = Join-Path $outDir ('lo_' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -263,7 +267,9 @@ try {
     Fail-Result -Code 'encrypted' -Message 'This .docx file is encrypted / password-protected (OLE container) and cannot be opened without a password.'
   }
 
-  Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'starting'; percent = 10 })
+  if ($Action -eq 'export_and_render' -or $Action -eq 'doc_to_docx') {
+    Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'starting'; indeterminate = $true })
+  }
 
   if ($Action -eq 'doc_to_docx') {
     if (-not $OutDocx) { Fail-Result -Code 'bad_args' -Message 'Missing OutDocx' }
@@ -296,6 +302,9 @@ try {
   }
   elseif ($Action -eq 'render_pdf_only') {
     $pdfToRender = if ($OutPdf -and (Test-Path -LiteralPath $OutPdf)) { $OutPdf } else { $resolvedInput }
+  }
+  elseif ($Action -eq 'render_pages') {
+    $pdfToRender = $resolvedInput
   }
   else {
     Fail-Result -Code 'bad_args' -Message "Unknown action: $Action"
@@ -337,23 +346,43 @@ try {
   $pagesFolder = Await-WinRT ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync((Resolve-Path -LiteralPath $PagesDir).Path)) ([Windows.Storage.StorageFolder])
 
   $totalPages = [int]$pdfDoc.PageCount
-  $basePct = if ($Action -eq 'render_pdf_only') { 15 } else { 50 }
-  Emit-Event ([PSCustomObject]@{
-    event = 'stage'
-    stage = 'pdf_ready'
-    percent = $basePct
-    page_count = $totalPages
-    backend = $usedBackend
-    export_mode = $script:ExportModeTag
-    pdf_path = $pdfToRender
-  })
+  $targetList = @()
+  if ($Action -eq 'render_pages' -and $PageNumbers -and $PageNumbers.Count -gt 0) {
+    foreach ($pn in $PageNumbers) {
+      if ($pn -ge 1 -and $pn -le $totalPages) { $targetList += $pn }
+    }
+  } else {
+    for ($p = 1; $p -le $totalPages; $p++) { $targetList += $p }
+  }
+
+  if ($Action -ne 'render_pages') {
+    Emit-Event ([PSCustomObject]@{
+      event = 'stage'
+      stage = 'pdf_ready'
+      indeterminate = $false
+      percent = 0
+      page_count = $totalPages
+      backend = $usedBackend
+      export_mode = $script:ExportModeTag
+      pdf_path = $pdfToRender
+    })
+  }
 
   $pages = @()
-  for ($i = 0; $i -lt $totalPages; $i++) {
-    $page = $pdfDoc.GetPage([uint32]$i)
-    $outW = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Width * $Scale)))
-    $outH = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Height * $Scale)))
-    $pngName = "page_$($i + 1).png"
+  $doneCount = 0
+  $renderCount = [Math]::Max(1, $targetList.Count)
+
+  foreach ($pnum in $targetList) {
+    $page = $pdfDoc.GetPage([uint32]($pnum - 1))
+    if ($Action -eq 'render_pages' -and $TargetWidth -gt 0) {
+      $outW = [uint32]([Math]::Min(3200, [Math]::Max(200, $TargetWidth)))
+      $outH = [uint32]([Math]::Max(1, [Math]::Round($outW * ($page.Size.Height / [Math]::Max(1.0, $page.Size.Width)))))
+      $pngName = "zoom_p${pnum}_w${outW}.png"
+    } else {
+      $outW = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Width * $Scale)))
+      $outH = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Height * $Scale)))
+      $pngName = "page_${pnum}.png"
+    }
     $pngPath = Join-Path (Resolve-Path -LiteralPath $PagesDir).Path $pngName
 
     $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
@@ -371,25 +400,29 @@ try {
       $page.Dispose()
     }
 
+    $doneCount++
     $pageObj = [PSCustomObject]@{
-      page = $i + 1
+      page = $pnum
       path = $pngPath
       width = [int]$outW
       height = [int]$outH
     }
     $pages += $pageObj
 
-    $pct = $basePct + [int][Math]::Round((100.0 - $basePct) * ($i + 1) / [Math]::Max(1, $totalPages))
-    Emit-Event ([PSCustomObject]@{
-      event = 'page'
-      stage = 'rendering_pages'
-      page = ($i + 1)
-      page_count = $totalPages
-      path = $pngPath
-      width = [int]$outW
-      height = [int]$outH
-      percent = $pct
-    })
+    if ($Action -ne 'render_pages') {
+      $pct = [int][Math]::Round(100.0 * $doneCount / $renderCount)
+      Emit-Event ([PSCustomObject]@{
+        event = 'page'
+        stage = 'rendering_pages'
+        indeterminate = $false
+        page = $pnum
+        page_count = $totalPages
+        path = $pngPath
+        width = [int]$outW
+        height = [int]$outH
+        percent = $pct
+      })
+    }
   }
   $swR.Stop()
 

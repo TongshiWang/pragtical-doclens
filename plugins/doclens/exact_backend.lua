@@ -301,6 +301,97 @@ function backend.prepare_exact(path, opts, callback)
   end)
 end
 
+---Re-render specific pages from the cached high-fidelity PDF at target pixel width for crisp high zoom.
+---@param pdf_path string
+---@param doc_path string
+---@param page_numbers integer[]
+---@param target_width number
+---@param callback fun(result?: table, err?: string)
+function backend.rerender_pages(pdf_path, doc_path, page_numbers, target_width, callback)
+  if type(pdf_path) ~= "string" or type(page_numbers) ~= "table" or #page_numbers == 0 then
+    callback(nil, "Invalid arguments for page re-render")
+    return
+  end
+  local info = system.get_file_info(pdf_path)
+  if not info or info.type ~= "file" then
+    callback(nil, "Cached PDF not found: " .. tostring(pdf_path))
+    return
+  end
+
+  local q_w = math.min(3200, math.max(400, math.floor(((tonumber(target_width) or 1600) + 99) / 100) * 100))
+  local zoom_dir = backend.cache_dir_for(doc_path or pdf_path) .. PATHSEP .. "zoom_cache"
+
+  -- Return instant cache hit if all requested zoomed page PNGs already exist
+  local cached_pages = {}
+  local all_cached = true
+  for _, pnum in ipairs(page_numbers) do
+    local ppath = string.format("%s%szoom_p%d_w%d.png", zoom_dir, PATHSEP, pnum, q_w)
+    local pinfo = system.get_file_info(ppath)
+    if pinfo and pinfo.type == "file" then
+      cached_pages[#cached_pages + 1] = { page = pnum, path = ppath, width = q_w }
+    else
+      all_cached = false
+      break
+    end
+  end
+  if all_cached and #cached_pages == #page_numbers then
+    callback({ ok = true, cache_hit = true, pages = cached_pages })
+    return
+  end
+
+  core.add_thread(function()
+    if PLATFORM == "Windows" then
+      local res, err = run_win_helper({
+        action = "render_pages",
+        input_path = pdf_path,
+        pages_dir = zoom_dir,
+        pages = page_numbers,
+        target_width = q_w,
+        result_file = zoom_dir .. PATHSEP .. "zoom_result.json",
+      })
+      if res and res.ok then
+        callback(res)
+      else
+        callback(nil, err or "High-zoom page re-render failed")
+      end
+    else
+      common.mkdirp(zoom_dir)
+      local out_pages = {}
+      for _, pnum in ipairs(page_numbers) do
+        local out_png = string.format("%s%szoom_p%d_w%d.png", zoom_dir, PATHSEP, pnum, q_w)
+        local stem = string.format("%s%stmp_p%d_w%d", zoom_dir, PATHSEP, pnum, q_w)
+        local ps = tostring(pnum)
+        local ws = tostring(q_w)
+        local ok_render = false
+        local p_ppm = process.start({
+          "pdftoppm", "-png", "-singlefile", "-f", ps, "-l", ps,
+          "-scale-to-x", ws, "-scale-to-y", "-1", pdf_path, stem
+        })
+        if p_ppm and p_ppm:wait(60000) == 0 and system.get_file_info(stem .. ".png") then
+          os.remove(out_png)
+          os.rename(stem .. ".png", out_png)
+          ok_render = true
+        else
+          local p_mu = process.start({
+            "mutool", "draw", "-F", "png", "-w", ws, "-o", out_png, pdf_path, ps
+          })
+          if p_mu and p_mu:wait(60000) == 0 and system.get_file_info(out_png) then
+            ok_render = true
+          end
+        end
+        if ok_render then
+          out_pages[#out_pages + 1] = { page = pnum, path = out_png, width = q_w }
+        end
+      end
+      if #out_pages > 0 then
+        callback({ ok = true, pages = out_pages })
+      else
+        callback(nil, "Failed to re-render pages from PDF")
+      end
+    end
+  end)
+end
+
 ---Convert legacy binary .doc to a cached .docx for Reading Mode, asynchronously.
 ---@param path string
 ---@param opts? { backend?: string, force?: boolean }
