@@ -5,7 +5,7 @@
 [![Pragtical mod-version](https://img.shields.io/badge/Pragtical-mod--version%203-3574F0.svg)](https://pragtical.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**DocLens（文档双镜）** 是为 [Pragtical](https://pragtical.dev/) 打造的 **Windows 优先、跨平台渐进兼容** 双模式文档阅读插件（Linux/macOS 通过非阻塞 `soffice` / `pdftoppm` / `mutool` 回退支持，待实机桌面验证），支持直接在编辑器标签页内查看 **Word/文本文档（`.docx`/`.doc`/`.docm`/`.dot`/`.dotx`/`.dotm`/`.rtf`/`.odt`/`.wps`/`.wpt`）**、**演示文稿（`.pptx`/`.ppt`/`.ppsx`/`.pps`/`.odp`）** 与 **PDF（`.pdf`）** 文档，免去内置浏览器/CEF 上百兆体积，兼顾毫秒级护眼流式阅读、跨模式锚点/幻灯片同步与原版打印版式核对：
+**DocLens（文档双镜）** 是为 [Pragtical](https://pragtical.dev/) 打造的 **Windows 优先、跨平台渐进兼容** 双模式文档阅读插件（**目前仅在 Windows 11 系统完成实机验收；Windows 10、Linux 及 macOS 回退路径 `soffice` / `pdftoppm` / `mutool` 尚未经过真机验证**），支持直接在编辑器标签页内查看 **Word/文本文档（`.docx`/`.doc`/`.docm`/`.dot`/`.dotx`/`.dotm`/`.rtf`/`.odt`/`.wps`/`.wpt`）**、**演示文稿（`.pptx`/`.ppt`/`.ppsx`/`.pps`/`.odp`）** 与 **PDF（`.pdf`）** 文档，免去内置浏览器/CEF 上百兆体积，兼顾毫秒级护眼流式阅读、跨模式锚点/幻灯片同步与原版打印版式核对：
 
 1. **阅读模式（纯 Lua OOXML XML 解析 + 原生 `MarkdownView`）**：
    - 秒级打开、零浏览器内核开销（XML 解析与排版完全为纯 Lua，无第三方二进制依赖；ZIP 安全解包非阻塞调用系统内置 `tar` 或 Unix `unzip`/`tar`）、自动匹配当前编辑器暗色/亮色主题、窄屏分栏自动换行、直接划词复制，并支持大纲标题（含 `w:outlineLvl` 与样式 `basedOn` 继承链）、列表、表格、嵌入/浮动图片，以及 Word 文档的 **修订痕迹及批注** 切换（`{++新增++}`、`{--删除--}`、`[cN]`、`[fn:N]`）。
@@ -14,7 +14,7 @@
 2. **准确格式模式（原版打印与幻灯片版式预览）**：
    - 自动通过**全局 FIFO 串行队列**调度本机 Microsoft Word / PowerPoint / WPS / LibreOffice 生成原版 PDF（Word 开启顶部 **Revisions** 时按原版修订批注 `Item = 7` 导出；Office COM 统一启用 `AutomationSecurity = 3` 禁用宏），随后极速读取总页数与每页真实宽高建立无跳动占位布局，并**仅优先光栅化当前视口及前后 1–2 页**。
    - **幻灯片高度适应与垂直居中**：演示文稿在 **Fit Width（适应页面）** 模式下自动封顶视口高度并在高屏宽下垂直居中对齐，宽屏 16:9 / 4:3 页面不会被纵向裁切。
-   - **常驻 Worker、高清重绘与内存预算**：Windows 10/11 复用空闲自动退出的 `Windows.Data.Pdf` 常驻 Worker（异常退出自动重建），放大视图直接重绘原版 PDF；按字节预算执行 **Page Canvas LRU 淘汰**（默认 `128 MiB`）并在累计淘汰每 `32 MiB` 及关闭标签页时主动回收底层 C++ Canvas 像素缓存。
+   - **常驻 Worker、高清重绘与内存预算**：Windows 复用空闲自动退出的 `Windows.Data.Pdf` 常驻 Worker（已在 Windows 11 实机验收，异常退出自动重建），放大视图直接重绘原版 PDF；按字节预算执行 **Page Canvas LRU 淘汰**（默认 `128 MiB`）并在累计淘汰每 `32 MiB` 及关闭标签页时主动回收底层 C++ Canvas 像素缓存。
    - **跨模式标题与页码锚点同步（`Ctrl+Shift+M`）**：随 Word PDF 导出提取原版标题 `(page, y_ratio)` 锚点，对演示文稿与无原生锚点场景则通过 `outline[i].page_hint` 与 `MarkdownView` 标题纵坐标分段线性插值，切页对齐稳健可靠。
    - **安全边界与进程隔离**：OOXML 读取先经纯 Lua Central Directory + LFH 双重安全校验；Microsoft Word COM（`Word.Application`）与 PowerPoint COM（`PowerPoint.Application`）**严格使用各自独立 COM 实例**并共用全局串行队列，打开前均执行 **`AutomationSecurity = 3` 写入后回读校验（fail-closed 禁宏保护）**；WinRT PDF Worker 全局单例按请求 `id` 严格隔离回包。
    - **跨标签全局内存与磁盘缓存生命周期管理**：在单标签 `128 MiB` 预算之上增加 **全局多标签画布内存上限**（`global_canvas_memory_budget_mb`，默认 **`256 MiB`**，优先淘汰后台标签页并在切回时从磁盘 PNG 秒级恢复），并引入 **磁盘缓存空间上限**（`disk_cache_limit_mb`，默认 **`512 MiB`**），自动清理超限最久未访问的非活动文档缓存及遗留临时文件，手动清理同样保护已打开中的标签页。
@@ -43,14 +43,16 @@
 
 | 运行环境与后端 | 当前验证状态 | 说明与已知限制 |
 | :--- | :--- | :--- |
-| **Windows 10/11 — Microsoft Word COM (`Word.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已完成真机全链路验证** | 实测通过 `.docx`/`.docm`/`.dotx`/`.dotm`/`.rtf`/`.odt`：无批注（`print_fast`）与带修订批注（`print_markup`）PDF 导出、中间 `.docx` 转换（`doc_to_docx`）、`AutomationSecurity = 3` 禁用宏、标题锚点提取、全局串行排队、导出取消、加密文档拦截、高倍重绘、300 页长文档压测与 Worker 自动重启。 |
-| **Windows 10/11 — Microsoft PowerPoint COM (`PowerPoint.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已完成真机全链路验证** | 实测通过 `.pptx`/`.ppsx`/`.odp`：`DisplayAlerts = 1`（`ppAlertsNone`）、`AutomationSecurity = 3`、`Presentations.Open(..., WithWindow=0)` 静默打开、PDF 导出（主路径 `SaveAs(..., 32)` + `ExportAsFixedFormat` 回退）、`.odp` → `.pptx` 中间转换、Slide 3 跨模式同步与适应高度居中布局。 |
-| **Windows 10/11 — WPS Office COM (`KWPS.Application` / `KWPP.Application`) + WinRT `Windows.Data.Pdf`** | **⚠️ 已实现回退路径 — 待 WPS 真机实测** | 代码通过 `KWPS`/`KWPP` 调用对应 COM 封装（`.wps`/`.wpt` 自动优先尝试 WPS），但当前测试机未安装 WPS，兼容性待实机验证。 |
-| **Windows / Linux / macOS — LibreOffice (`soffice --headless`)** | **⚠️ 已实现回退路径 — 待 LibreOffice 真机实测** | 使用 `--headless --convert-to pdf/docx/pptx`（Linux/macOS 配合 `pdftoppm` 或 `mutool`）；中文字体回退与分页细节可能与 Microsoft Office 有差异，且不支持 Word 原生批注气泡。 |
+| **Windows 11 — Microsoft Word COM (`Word.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机完成全链路验收** | 实测通过 `.docx`/`.docm`/`.dotx`/`.dotm`/`.rtf`/`.odt`：无批注（`print_fast`）与带修订批注（`print_markup`）PDF 导出、中间 `.docx` 转换（`doc_to_docx`）、`AutomationSecurity = 3` 禁用宏、标题锚点提取、全局串行排队、导出取消、加密文档拦截、高倍重绘、300 页长文档压测与 Worker 自动重启。 |
+| **Windows 11 — Microsoft PowerPoint COM (`PowerPoint.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机完成全链路验收** | 实测通过 `.pptx`/`.ppsx`/`.odp`：`DisplayAlerts = 1`（`ppAlertsNone`）、`AutomationSecurity = 3`、`Presentations.Open(..., WithWindow=0)` 静默打开、PDF 导出（主路径 `SaveAs(..., 32)` + `ExportAsFixedFormat` 回退）、`.odp` → `.pptx` 中间转换、Slide 3 跨模式同步与适应高度居中布局。 |
+| **Windows — WPS Office COM (`KWPS.Application` / `KWPP.Application`) + WinRT `Windows.Data.Pdf`** | **⚠️ 已实现回退路径 — 未经实机验证** | 代码通过 `KWPS`/`KWPP` 调用对应 COM 封装（`.wps`/`.wpt` 自动优先尝试 WPS），但当前测试机未安装 WPS，未在实机环境验证。 |
+| **Windows / Linux / macOS — LibreOffice (`soffice --headless`)** | **⚠️ 已实现回退路径 — 未经实机验证** | 使用 `--headless --convert-to pdf/docx/pptx`（Linux/macOS 配合 `pdftoppm` 或 `mutool`）；中文字体回退与分页细节可能与 Microsoft Office 有差异，且不支持 Word 原生批注气泡。 |
+
+> **平台实机验证说明**：本项目的所有自动化测试、COM / WinRT 导出与真实桌面 GUI 验收**仅在 Windows 11 系统实机完成**；**Windows 10、Linux 与 macOS 均未经真机验证**（包括阅读模式在 Unix 下的 `unzip`/`tar`、LibreOffice `soffice --headless`、`pdftoppm`/`mutool` 及 Windows WPS COM 回退路径）。
 
 ---
 
-## 自定义默认启动模式与接管开关（含 10 项设置）
+## 自定义默认启动模式与接管开关（含 12 项设置）
 
 打开 **工具 > 设置 > 插件 > DocLens（文档双镜）**（共 `12` 项可视化配置，含全局画布上限 `256 MiB`、磁盘缓存上限 `512 MiB` 及 `handle_pdf` / `handle_presentations` 开关）：
 
