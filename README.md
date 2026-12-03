@@ -5,7 +5,7 @@
 [![Pragtical mod-version](https://img.shields.io/badge/Pragtical-mod--version%203-3574F0.svg)](https://pragtical.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**DocLens** is a Windows-first, dual-mode document viewer plugin for [Pragtical](https://pragtical.dev/) (**currently verified on real Windows 11 machines only; Windows 10, Linux, and macOS fallbacks via LibreOffice / `pdftoppm` / `mutool` have not yet been verified on real machines**) that lets you read **Word/Text documents (`.docx`, `.doc`, `.docm`, `.dot`, `.dotx`, `.dotm`, `.rtf`, `.odt`, `.wps`, `.wpt`)**, **Presentations (`.pptx`, `.ppt`, `.ppsx`, `.pps`, `.odp`)**, and **PDF (`.pdf`)** files directly inside editor tabs — with two complementary viewing lenses, anchor/slide cross-mode scroll synchronization, and configurable startup defaults:
+**DocLens** is a Windows-first, cross-platform dual-mode document viewer plugin for [Pragtical](https://pragtical.dev/) (**verified on real Windows 11 with MS Office, WPS Office 12, LibreOffice, and WinRT, plus Linux `Ubuntu 24.04` WSL2 with LibreOffice / Poppler / standalone MuPDF `mutool` and maintainer real-Linux confirmation on `.odt`/`.pdf`; Windows 10 and macOS have not yet been verified on real machines**) that lets you read **Word/Text documents (`.docx`, `.doc`, `.docm`, `.dot`, `.dotx`, `.dotm`, `.rtf`, `.odt`, `.wps`, `.wpt`)**, **Presentations (`.pptx`, `.ppt`, `.ppsx`, `.pps`, `.odp`)**, and **PDF (`.pdf`)** files directly inside editor tabs — with two complementary viewing lenses, anchor/slide cross-mode scroll synchronization, and configurable startup defaults:
 
 1. **Reading Mode (Pure-Lua OOXML Parser + Native `MarkdownView`)**:
    - Fast startup (zero Chromium/CEF overhead; XML parsing and layout run purely in Lua while ZIP extraction delegates non-blockingly to built-in OS `tar` on Windows or `unzip`/`tar` on Unix), automatic dark/light theme matching, word wrapping in split panes, text selection/copy, outline headings (including `w:outlineLvl` & `basedOn` chains), lists, tables, embedded/floating images, and an optional **Revisions & Comments** toggle for Word documents (`{++ins++}`, `{--del--}`, `[cN]`, `[fn:N]`).
@@ -17,7 +17,7 @@
    - **Presentation Fit & Centering**: Slide decks enforce a viewport height cap alongside width fit in **Fit Width** mode (`zoom_mode = "fit"`) and vertically center shorter slides so 16:9 / 4:3 slides frame cleanly in split or maximized tabs without vertical clipping.
    - **Scalable Long-Document Architecture**: Serializes Office COM exports through a global FIFO queue, pre-inspects PDF page sizes for non-jumping placeholder layout, rasterizes visible viewport pages + ±1–2 adjacent pages on demand, re-renders visible pages cleanly from cached PDFs when zooming in, reuses a persistent idle-timeout `Windows.Data.Pdf` worker on Windows (with auto-respawn on unexpected exit), and enforces a configurable RAM Canvas LRU budget (default `128 MiB`) with periodic native buffer reclamation.
    - **Anchor & Slide Scroll Sync (`Ctrl+Shift+M`)**: Extracts Word heading `(page, y_ratio)` coordinates alongside Office PDF export (with OOXML `outline[i].page_hint` interpolation for presentations and Word documents) and maps positions via piecewise linear interpolation with `MarkdownView` heading coordinates.
-   - **Safe Security & Process Boundaries**: Every OOXML container runs pure-Lua Central Directory + Local File Header validation (blocking ZIP Slip, symlinks, and bombs). Local Microsoft Word & PowerPoint COM exports run via separate Office COM queues (`Word.Application` vs `PowerPoint.Application`, global Office concurrency = 1) with strict **fail-closed macro disable verification (`AutomationSecurity = 3` read-back check)**. All WinRT requests enforce strict request `id` matching on the shared singleton worker.
+   - **Safe Security & Process Boundaries**: Every OOXML container runs pure-Lua Central Directory + Local File Header validation (blocking ZIP Slip, symlinks, and bombs). Local Microsoft Word & PowerPoint COM exports run via separate Office COM queues (`Word.Application` vs `PowerPoint.Application`, global Office concurrency = 1) with strict **fail-closed macro disable verification (`AutomationSecurity = 3` read-back check)** (`KWPS.Application` honors `AutomationSecurity = 3` too, whereas `KWPP.Application` ignores `AutomationSecurity = 3` writes and reads back `1`). All WinRT requests enforce strict request `id` matching on the shared singleton worker, and all Lua subprocess pipes avoid `process.stream:read("all")` (using non-blocking `proc:read_stdout(8192)` / `proc:read_stderr(4096)` loops) for compatibility on LuaJIT builds both before and after [`pragtical/pragtical#749`](https://github.com/pragtical/pragtical/pull/749).
    - **Cross-Tab Memory & Disk Cache Lifecycle**: Enforces both per-tab LRU (`canvas_memory_budget_mb`, default `128 MiB`) and a **global RAM Canvas cap across all open tabs** (`global_canvas_memory_budget_mb`, default `256 MiB` — background tabs evict before active tabs and restore seamlessly from disk PNGs). Cached conversions track `.last_access` timestamps under a configurable **Disk Cache Size Limit** (`disk_cache_limit_mb`, default `512 MiB`) with automatic stale temp cleanup and active-tab protection during both background pruning and `Clear DocLens Cache`.
    - **File Association Error Fallback**: Error cards wrap diagnostics cleanly and provide one-click **`Open With...`** (`rundll32 shell32.dll,OpenAs_RunDLL` on Windows, avoiding default-app self-reopen loops), **`Show in Folder`**, **`Reading Mode`**, and **`Retry`** buttons.
    - **Presentation Capability Boundaries**: Exact Layout renders static exported slide frames (excluding slide animations, transitions, and embedded audio/video); search, text copy, and **Speaker Notes** are available in Reading Mode (`Ctrl+Shift+M`).
@@ -32,9 +32,9 @@
 | Category | Extension | Reading Mode | Exact Layout Mode | Notes & Limitations |
 | :--- | :--- | :--- | :--- | :--- |
 | **Word / Text (OOXML)** | **`.docx`**, **`.docm`**, **`.dotx`**, **`.dotm`** | ✅ Pure Lua parser (no Office required) | ✅ Office → PDF + on-demand PDF rasterizer | Encrypted/password-protected OLE containers are rejected gracefully without a password. Word COM opens with `AutomationSecurity = 3` (macros forced disabled). |
-| **Word / Text (Converted)** | **`.doc`**, **`.dot`**, **`.rtf`**, **`.odt`**, **`.wps`**, **`.wpt`** | ✅ Converted via local Office to cached `.docx`, then Lua parser | ✅ Converted via local Office to PDF + PDF rasterizer | `.doc`/`.dot`/`.rtf`/`.odt` require local Word/WPS/LibreOffice for both modes. `.wps`/`.wpt` prefer WPS COM (`KWPS`) → LibreOffice → Word COM fallback (experimental without WPS installed). |
+| **Word / Text (Converted)** | **`.doc`**, **`.dot`**, **`.rtf`**, **`.odt`**, **`.wps`**, **`.wpt`** | ✅ Converted via local Office to cached `.docx`, then Lua parser | ✅ Converted via local Office to PDF + PDF rasterizer | Verified with genuine OLE2 `.doc`/`.dot`/`.wps`/`.wpt` fixtures. `.wps`/`.wpt` prefer WPS COM (`KWPS`) → LibreOffice → Word; `.odt` skips WPS (`auto` routes Word/LibreOffice) because headless `KWPS` hangs on `.odt`. |
 | **Presentations (OOXML)** | **`.pptx`**, **`.ppsx`** | ✅ Pure Lua `pptx_parser` (slide order, tables, images, speaker notes; no Office required) | ✅ PowerPoint/WPS/LibreOffice → PDF + slide-fit HiDPI canvases | Encrypted OLE containers rejected cleanly. Revisions button is hidden on slide decks. Can be toggled off via `handle_presentations`. |
-| **Presentations (Converted)** | **`.ppt`**, **`.pps`**, **`.odp`** | ✅ Converted via local Office (`SaveAs 24`) to cached `.pptx`, then Lua parser | ✅ Converted via local Office to PDF + PDF rasterizer | Requires PowerPoint / WPS Presentation / LibreOffice for both modes. Verified for `.odp` via PowerPoint COM; `.ppt`/`.pps` share the same verified PowerPoint COM pipeline. |
+| **Presentations (Converted)** | **`.ppt`**, **`.pps`**, **`.odp`** | ✅ Converted via local Office (`SaveAs 24`) to cached `.pptx`, then Lua parser | ✅ Converted via local Office to PDF + PDF rasterizer | Verified with genuine OLE2 `.ppt`/`.pps` and `.odp` fixtures. `.odp` skips WPS (`auto` routes PowerPoint/LibreOffice) because `KWPP` throws `0xFFF40002` on `.odp`. |
 | **Fixed Layout** | **`.pdf`** | ❌ Not applicable | ✅ Direct PDF inspect & on-demand rasterization (no Office needed) | Enabled by default; can be toggled off via `handle_pdf` in plugin settings. |
 
 **Out of scope / Not handled**: `.xlsx`/`.xls`/`.csv`, `.epub`/`.fb2`, `.ofd`, `.chm`, `.eml`, `.djvu`, unknown binary hex dumps (left to Pragtical's default handling).
@@ -45,12 +45,12 @@
 
 | OS & Pipeline | Status | Notes & Known Limitations |
 | :--- | :--- | :--- |
-| **Windows 11 — Microsoft Word COM (`Word.Application`) + WinRT `Windows.Data.Pdf`** | **Verified (Real Windows 11 Machine)** | Verified end-to-end across `.docx`/`.docm`/`.dotx`/`.dotm`/`.rtf`/`.odt`: clean (`print_fast`) & markup (`print_markup`) PDF export, intermediate `.docx` conversion (`doc_to_docx`), `AutomationSecurity = 3`, heading anchor extraction, FIFO serial queue, cancellation cleanup, encrypted OLE guard, high-zoom rerender, 300-page suites, and worker crash auto-respawn. |
-| **Windows 11 — Microsoft PowerPoint COM (`PowerPoint.Application`) + WinRT `Windows.Data.Pdf`** | **Verified (Real Windows 11 Machine)** | Verified end-to-end across `.pptx`/`.ppsx`/`.odp`: `DisplayAlerts = 1` (`ppAlertsNone`), `AutomationSecurity = 3`, `Presentations.Open(..., WithWindow=0)`, PDF export (`SaveAs(..., 32)` primary / `ExportAsFixedFormat` fallback), `.odp` → `.pptx` intermediate conversion (`SaveAs(..., 24)`), Slide 3 cross-mode scroll sync, and fit-height centering. |
-| **Windows — WPS Office COM (`KWPS.Application` / `KWPP.Application`) + WinRT `Windows.Data.Pdf`** | **Implemented Fallback — Real-Machine Verification Pending** | Routed automatically when WPS is installed (`.wps`/`.wpt` prefer WPS first); not tested on a live WPS installation. |
-| **Windows / Linux / macOS — LibreOffice (`soffice --headless`)** | **Implemented Fallback — Real-Machine Verification Pending** | Uses `--headless --convert-to pdf` / `docx` / `pptx` (plus `pdftoppm` / `mutool` on Unix); pagination/CJK font fallback can differ from Microsoft Office, and native Word revision markup balloons are not supported. |
+| **Windows 11 — Microsoft Word COM (`Word.Application`) + WinRT `Windows.Data.Pdf`** | **Verified (Real Windows 11 Machine)** | Verified end-to-end across `.docx`/`.doc`/`.docm`/`.dot`/`.dotx`/`.dotm`/`.rtf`/`.odt`: clean (`print_fast`) & markup (`print_markup`) PDF export, intermediate `.docx` conversion (`doc_to_docx`), `AutomationSecurity = 3`, heading anchor extraction, FIFO serial queue, cancellation cleanup, encrypted OLE guard, high-zoom rerender, 300-page suites, and worker crash auto-respawn. |
+| **Windows 11 — Microsoft PowerPoint COM (`PowerPoint.Application`) + WinRT `Windows.Data.Pdf`** | **Verified (Real Windows 11 Machine)** | Verified end-to-end across `.pptx`/`.ppt`/`.ppsx`/`.pps`/`.odp`: `DisplayAlerts = 1` (`ppAlertsNone`), `AutomationSecurity = 3`, `Presentations.Open(..., WithWindow=0)`, PDF export (`SaveAs(..., 32)` primary / `ExportAsFixedFormat` fallback), `.ppt`/`.pps`/`.odp` → `.pptx` intermediate conversion (`SaveAs(..., 24)`), Slide 3 cross-mode scroll sync, and fit-height centering. |
+| **Windows 11 — WPS Office COM (`KWPS.Application` / `KWPP.Application`) + WinRT `Windows.Data.Pdf`** | **Verified (Real Windows 11 Machine — WPS 12.1.0)** | Verified across `.wps`/`.wpt`/`.docx`/`.doc`/`.rtf` (`KWPS`) and `.pptx`/`.ppt`/`.ppsx`/`.pps` (`KWPP`), including Prometheus multi-process PID tracking (`wps.exe` host + child `wps.exe`/`wpp.exe`) and clean exit. Known boundaries: `KWPS` honors `AutomationSecurity = 3`, whereas `KWPP` ignores `AutomationSecurity = 3` (reads back `1`); `.odt` hangs headlessly in `KWPS` and `.odp` fails (`0xFFF40002`) in `KWPP`, so `auto` routes `.odt`/`.odp` away from WPS and explicit `wps` fails fast cleanly. |
+| **Windows 11 & Linux (`Ubuntu 24.04` WSL2) — LibreOffice (`soffice --headless`) + WinRT / Poppler / MuPDF** | **Verified (Windows 11 & Linux WSL2; macOS Unverified)** | Verified on Windows 11 (`LibreOffice 26.8.3.1` across `.docx`/`.doc`/`.docm`/`.dotx`/`.rtf`/`.odt`/`.wps`/`.wpt`/`.pptx`/`.ppt`/`.ppsx`/`.odp` with short `%TEMP%\dl_lo_*` profiles avoiding `MAX_PATH`) and on `Ubuntu 24.04` WSL2 (`Pragtical 3.16.0-jit`, `LibreOffice 24.2.7.2`, `pdfinfo`/`pdftoppm`, and standalone `mutool pages`/`mutool draw` without Poppler, plus `jgmdev`'s real-Linux confirmation on `.odt`/`.pdf`). Pagination/CJK font fallback can differ from MS Office, and native Word revision markup balloons are not supported. |
 
-> **Platform Verification Notice**: All automated suites and live desktop GUI verification (Word/PowerPoint COM, WinRT `Windows.Data.Pdf`, and `register-associations.ps1`) were conducted **exclusively on Windows 11**. **Windows 10, Linux, and macOS have NOT been verified on real machines** (including Reading Mode `unzip`/`tar`, LibreOffice `soffice --headless`, `pdftoppm`/`mutool`, and Windows WPS COM fallbacks).
+> **Platform Verification Notice**: Real-machine checks now cover **Windows 11** (live desktop GUI + MS Word/PowerPoint/WPS COM + LibreOffice + WinRT) and **Linux** (`Ubuntu 24.04` WSL2 headless CLI suites + maintainer confirmation on `.odt`/`.pdf`). **Windows 10 and macOS have NOT yet been verified on real machines.**
 
 ---
 
@@ -102,18 +102,30 @@ Office export latency is reported separately from on-demand PDF rasterization so
 
 ## Installation
 
-### Method 1: PowerShell Installer (Windows)
+### Method 1: PPM / Plugin Manager (Recommended — Windows / Linux / macOS)
+
+Now included in the official [`pragtical/plugins`](https://github.com/pragtical/plugins) repository:
+
+```sh
+ppm install doclens
+```
+
+- Or search for **`doclens`** directly inside Pragtical's **Tools > Plugin Manager** and click **Install**.
+- *(Optional)* To track bleeding-edge `main` directly: `ppm repo add https://github.com/TongshiWang/pragtical-doclens.git:main` before running `ppm install doclens`.
+
+### Method 2: PowerShell Installer (Windows)
 
 ```powershell
 .\install.ps1
-# Optional: register all 16 supported extensions (.docx/.doc/.docm/.dot/.dotx/.dotm/.rtf/.odt/.wps/.wpt/.pptx/.ppt/.ppsx/.pps/.odp/.pdf) in Windows "Open with" & Default Apps
+# Optional: register all 16 supported extensions (.docx/.doc/.docm/.dot/.dotx/.dotm/.rtf/.odt/.wps/.wpt/.pptx/.ppt/.ppsx/.pps/.odp/.pdf)
+# via OpenWithProgids, SupportedTypes, and Capabilities\FileAssociations (without hijacking your existing defaults)
 .\install.ps1 -RegisterAssociations
 
 # Uninstall (add -PurgeCache to also delete converted PDF/image caches)
 .\uninstall.ps1 -PurgeCache
 ```
 
-### Method 2: Manual Install
+### Method 3: Manual Install
 
 Copy `plugins/doclens/` into `<USERDIR>/plugins/doclens/` and restart Pragtical.
 

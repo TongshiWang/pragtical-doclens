@@ -112,16 +112,78 @@ function Test-DocxOleMagic {
 }
 
 function Find-LibreOffice {
-  $cmd = Get-Command 'soffice' -ErrorAction SilentlyContinue
-  if ($cmd) { return $cmd.Source }
-  $candidates = @(
-    'C:\Program Files\LibreOffice\program\soffice.exe',
-    'C:\Program Files (x86)\LibreOffice\program\soffice.exe'
+  foreach ($cmdName in @('soffice.com', 'soffice')) {
+    $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source)) {
+      if ($cmd.Source -match 'soffice\.com$') {
+        $exeSibling = [System.IO.Path]::ChangeExtension($cmd.Source, '.exe')
+        if (Test-Path -LiteralPath $exeSibling) { return $exeSibling }
+      }
+      return $cmd.Source
+    }
+  }
+
+  # Registry App Paths & UNO InstallPath
+  $regCandidates = @(
+    @{ Key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\soffice.exe'; Prop = '(default)'; AppendExe = $false },
+    @{ Key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\soffice.exe'; Prop = '(default)'; AppendExe = $false },
+    @{ Key = 'HKLM:\SOFTWARE\LibreOffice\UNO\InstallPath'; Prop = '(default)'; AppendExe = $true },
+    @{ Key = 'HKLM:\SOFTWARE\WOW6432Node\LibreOffice\UNO\InstallPath'; Prop = '(default)'; AppendExe = $true }
   )
-  foreach ($c in $candidates) {
-    if (Test-Path -LiteralPath $c) { return $c }
+  foreach ($rc in $regCandidates) {
+    try {
+      if (Test-Path -LiteralPath $rc.Key) {
+        $val = (Get-ItemProperty -LiteralPath $rc.Key -ErrorAction SilentlyContinue).($rc.Prop)
+        if ($val) {
+          $p = [string]$val
+          if ($rc.AppendExe) { $p = Join-Path $p 'soffice.exe' }
+          if (Test-Path -LiteralPath $p) { return $p }
+        }
+      }
+    } catch {}
+  }
+
+  # Fresh User / Machine PATH from Registry (catches D:\LibreOffice\program before parent process restart)
+  $envSources = @(
+    @{ Root = [Microsoft.Win32.Registry]::CurrentUser; Sub = 'Environment' },
+    @{ Root = [Microsoft.Win32.Registry]::LocalMachine; Sub = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment' }
+  )
+  foreach ($es in $envSources) {
+    try {
+      $k = $es.Root.OpenSubKey($es.Sub, $false)
+      if ($k) {
+        try {
+          $raw = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::None)
+          foreach ($dir in ($raw -split ';')) {
+            $d = $dir.Trim().Trim('"')
+            if (-not $d) { continue }
+            $cand = Join-Path $d 'soffice.exe'
+            if (Test-Path -LiteralPath $cand) { return $cand }
+          }
+        } finally {
+          $k.Close()
+        }
+      }
+    } catch {}
+  }
+
+  foreach ($drv in @('C:', 'D:', 'E:', 'F:')) {
+    foreach ($rel in @('Program Files\LibreOffice\program\soffice.exe', 'Program Files (x86)\LibreOffice\program\soffice.exe', 'LibreOffice\program\soffice.exe')) {
+      $c = "$drv\$rel"
+      if (Test-Path -LiteralPath $c) { return $c }
+    }
   }
   return $null
+}
+
+function Format-WinProcessArg {
+  param([string]$Arg)
+  if ($null -eq $Arg) { return '""' }
+  if ($Arg -eq '') { return '""' }
+  if ($Arg -notmatch '[\s"\t]') { return $Arg }
+  $escaped = [regex]::Replace($Arg, '(\\+)"', '$1$1\"')
+  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+  return '"' + $escaped + '"'
 }
 
 $script:ExportModeTag = 'unknown'
@@ -256,6 +318,54 @@ function Enforce-MacroSecurity {
   }
 }
 
+function Get-ComProcessNames {
+  param(
+    [string]$ProgId,
+    [ValidateSet('word', 'powerpoint')]
+    [string]$Family
+  )
+  if ($ProgId -like '*KWPS*' -or $ProgId -like '*Kwps*' -or $ProgId -like '*KWPP*' -or $ProgId -like '*Kwpp*') {
+    # WPS 12 Prometheus mode runs KWPP under a wps.exe host + wpp.exe child worker (and KWPS under two wps.exe processes).
+    return ,@('wps', 'wpp')
+  }
+  if ($Family -eq 'powerpoint') { return ,@('POWERPNT') }
+  return ,@('WINWORD')
+}
+
+function Get-ComProcessSnapshot {
+  param([string[]]$ProcessNames)
+  return ,@((Get-Process -Name $ProcessNames -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+}
+
+function Resolve-OwnedComPid {
+  param([int[]]$SpawnedPids)
+  if (-not $SpawnedPids -or $SpawnedPids.Count -eq 0) { return 0 }
+  if ($SpawnedPids.Count -eq 1) { return [int]$SpawnedPids[0] }
+  try {
+    $idSet = @{}
+    foreach ($spid in $SpawnedPids) { $idSet[[int]$spid] = $true }
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $idSet.ContainsKey([int]$_.ProcessId) })
+    $roots = @($procs | Where-Object { -not $idSet.ContainsKey([int]$_.ParentProcessId) })
+    if ($roots.Count -eq 1) { return [int]$roots[0].ProcessId }
+    $prom = @($procs | Where-Object { $_.CommandLine -match '/prometheus|/Automation|-Embedding' })
+    if ($prom.Count -ge 1) { return [int]$prom[0].ProcessId }
+  } catch {}
+  return [int]$SpawnedPids[0]
+}
+
+function Wait-ComProcessesExit {
+  param(
+    [int[]]$SpawnedPids,
+    [int]$TimeoutSeconds = 4
+  )
+  $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+  while ($SpawnedPids.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+    $alive = @((Get-Process -Id $SpawnedPids -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+    if ($alive.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 120
+  }
+}
+
 function Invoke-OfficeComExport {
   param(
     [string]$ProgId,
@@ -266,8 +376,8 @@ function Invoke-OfficeComExport {
   )
   $script:DocAnchors = @()
   $script:AnchorsMs = 0.0
-  $procName = if ($ProgId -like '*KWPS*' -or $ProgId -like '*Kwps*') { 'wps' } else { 'WINWORD' }
-  $beforePids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+  $procNames = Get-ComProcessNames -ProgId $ProgId -Family 'word'
+  $beforePids = Get-ComProcessSnapshot -ProcessNames $procNames
   $app = $null
   $docs = $null
   $doc = $null
@@ -284,9 +394,9 @@ function Invoke-OfficeComExport {
     $t = [Type]::GetTypeFromProgID($ProgId)
     if ($null -eq $t) { throw "ProgID not registered: $ProgId" }
     $app = [Activator]::CreateInstance($t)
-    $afterPids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+    $afterPids = Get-ComProcessSnapshot -ProcessNames $procNames
     $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
-    $ownedPid = if ($spawnedPids.Count -eq 1) { [int]$spawnedPids[0] } else { 0 }
+    $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
 
     $app.Visible = $false
     $app.DisplayAlerts = 0
@@ -324,7 +434,11 @@ function Invoke-OfficeComExport {
         }
       }
     } else {
-      $doc.SaveAs2([string]$tmpDest, 16)
+      try {
+        $doc.SaveAs2([string]$tmpDest, 16)
+      } catch {
+        $doc.SaveAs([string]$tmpDest, 12)
+      }
       $script:ExportModeTag = 'doc_to_docx'
     }
     $swExp.Stop()
@@ -356,15 +470,15 @@ function Invoke-OfficeComExport {
       try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($docs) } catch {}
     }
     if ($null -ne $app) {
-      # Only suppress NormalTemplate dirty state when we confirmed a private COM instance
+      # Only suppress NormalTemplate and quit when we confirmed a private COM instance
       if ($spawnedPids.Count -gt 0) {
         try {
           $nt = $app.NormalTemplate
           $nt.Saved = $true
           [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($nt)
         } catch {}
+        try { $app.Quit(0) } catch {}
       }
-      try { $app.Quit(0) } catch {}
       try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($app) } catch {}
     }
     [GC]::Collect()
@@ -376,12 +490,7 @@ function Invoke-OfficeComExport {
     }
   }
 
-  $deadline = [DateTime]::UtcNow.AddSeconds(4)
-  while ($spawnedPids.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
-    $alive = @((Get-Process -Id $spawnedPids -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
-    if ($alive.Count -eq 0) { break }
-    Start-Sleep -Milliseconds 120
-  }
+  Wait-ComProcessesExit -SpawnedPids $spawnedPids
 }
 
 function Invoke-PowerPointComExport {
@@ -393,8 +502,8 @@ function Invoke-PowerPointComExport {
   )
   $script:DocAnchors = @()
   $script:AnchorsMs = 0.0
-  $procName = if ($ProgId -like '*KWPP*' -or $ProgId -like '*Kwpp*' -or $ProgId -like '*Kwps*') { 'wpp' } else { 'POWERPNT' }
-  $beforePids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+  $procNames = Get-ComProcessNames -ProgId $ProgId -Family 'powerpoint'
+  $beforePids = Get-ComProcessSnapshot -ProcessNames $procNames
   $app = $null
   $presentations = $null
   $pres = $null
@@ -411,9 +520,9 @@ function Invoke-PowerPointComExport {
     $t = [Type]::GetTypeFromProgID($ProgId)
     if ($null -eq $t) { throw "ProgID not registered: $ProgId" }
     $app = [Activator]::CreateInstance($t)
-    $afterPids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
+    $afterPids = Get-ComProcessSnapshot -ProcessNames $procNames
     $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
-    $ownedPid = if ($spawnedPids.Count -eq 1) { [int]$spawnedPids[0] } else { 0 }
+    $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
 
     # PowerPoint throws if Visible = $false; PpAlertLevel.ppAlertsNone = 1 (0 is invalid and leaves alerts enabled)
     try { $app.DisplayAlerts = 1 } catch {}
@@ -483,12 +592,7 @@ function Invoke-PowerPointComExport {
     }
   }
 
-  $deadline = [DateTime]::UtcNow.AddSeconds(4)
-  while ($spawnedPids.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
-    $alive = @((Get-Process -Id $spawnedPids -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
-    if ($alive.Count -eq 0) { break }
-    Start-Sleep -Milliseconds 120
-  }
+  Wait-ComProcessesExit -SpawnedPids $spawnedPids
 }
 
 function Convert-Document {
@@ -510,14 +614,14 @@ function Convert-Document {
       'powerpoint'  { @('powerpoint') }
       'wps'         { @('wps_pres') }
       'libreoffice' { @('libreoffice') }
-      default       { @('powerpoint', 'wps_pres', 'libreoffice') }
+      default       { if ($srcExt -eq '.odp') { @('powerpoint', 'libreoffice') } else { @('powerpoint', 'wps_pres', 'libreoffice') } }
     }
   } else {
     $order = switch ($PrefBackend) {
       'word'        { @('word') }
       'wps'         { @('wps') }
       'libreoffice' { @('libreoffice') }
-      default       { if ($isWpsDoc) { @('wps', 'libreoffice', 'word') } else { @('word', 'wps', 'libreoffice') } }
+      default       { if ($isWpsDoc) { @('wps', 'libreoffice', 'word') } elseif ($srcExt -eq '.odt') { @('word', 'libreoffice') } else { @('word', 'wps', 'libreoffice') } }
     }
   }
 
@@ -537,6 +641,10 @@ function Convert-Document {
       }
     }
     elseif ($b -eq 'wps') {
+      if ($srcExt -eq '.odt') {
+        $script:BackendErrors += "WPS Writer COM: .odt hangs headlessly; use exact_backend='auto', 'libreoffice', or 'word'."
+        continue
+      }
       $prog = $null
       foreach ($p in @('KWPS.Application', 'Kwps.Application')) {
         if ($null -ne [Type]::GetTypeFromProgID($p)) { $prog = $p; break }
@@ -567,6 +675,10 @@ function Convert-Document {
       }
     }
     elseif ($b -eq 'wps_pres') {
+      if ($srcExt -eq '.odp') {
+        $script:BackendErrors += "WPS Presentation COM: .odp conversion is unsupported headlessly; use exact_backend='auto', 'libreoffice', or 'powerpoint'."
+        continue
+      }
       $prog = $null
       foreach ($p in @('KWPP.Application', 'Kwpp.Application')) {
         if ($null -ne [Type]::GetTypeFromProgID($p)) { $prog = $p; break }
@@ -590,24 +702,62 @@ function Convert-Document {
           Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true; owned_com_pid = 0 })
           $fmt = if ($Kind -eq 1) { 'pdf' } elseif ($Kind -eq 3) { 'pptx' } else { 'docx' }
           $outDir = Split-Path -Parent $DestPath
-          [string]$tmpOutDir = [System.IO.Path]::Combine($outDir, ('lo_' + [Guid]::NewGuid().ToString('N').Substring(0, 8)))
+          $tag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+          [string]$tmpOutDir = [System.IO.Path]::Combine($outDir, ('lo_' + $tag))
+          # Keep LibreOffice UserInstallation short in TEMP; long cache paths exceed Windows MAX_PATH inside the profile.
+          [string]$loProfileDir = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ('dl_lo_' + $tag))
           $null = New-Item -ItemType Directory -Path $tmpOutDir -Force
+          $null = New-Item -ItemType Directory -Path $loProfileDir -Force
           try {
+            $loProfileUri = ([System.Uri]$loProfileDir).AbsoluteUri
+            $argItems = @(
+              '--headless',
+              '--norestore',
+              '--nofirststartwizard',
+              "-env:UserInstallation=$loProfileUri",
+              '--convert-to', $fmt,
+              '--outdir', $tmpOutDir,
+              $SrcPath
+            )
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $soffice
+            $psi.Arguments = (($argItems | ForEach-Object { Format-WinProcessArg $_ }) -join ' ')
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+
             $swExp = [System.Diagnostics.Stopwatch]::StartNew()
-            $p = Start-Process -FilePath $soffice -ArgumentList @('--headless', '--norestore', '--convert-to', $fmt, '--outdir', $tmpOutDir, $SrcPath) -NoNewWindow -PassThru -Wait
-            $swExp.Stop()
-            $script:ExportMs = [Math]::Round($swExp.Elapsed.TotalMilliseconds, 1)
-            if ($p.ExitCode -eq 0) {
-              $produced = Get-ChildItem -LiteralPath $tmpOutDir -Filter "*.$fmt" | Select-Object -First 1
-              if ($produced) {
-                Atomic-MoveFile -TempPath $produced.FullName -DestPath $DestPath
-                $script:ExportModeTag = 'libreoffice'
-                return 'libreoffice'
+            $p = New-Object System.Diagnostics.Process
+            $p.StartInfo = $psi
+            $null = $p.Start()
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit(120000)) {
+              try { $p.Kill() } catch {}
+              $swExp.Stop()
+              $script:BackendErrors += 'LibreOffice timed out after 120s'
+            } else {
+              $swExp.Stop()
+              $script:ExportMs = [Math]::Round($swExp.Elapsed.TotalMilliseconds, 1)
+              try { $null = $outTask.Wait(2000); $null = $errTask.Wait(2000) } catch {}
+              $exitCode = $p.ExitCode
+              $p.Dispose()
+              if ($exitCode -eq 0) {
+                $produced = Get-ChildItem -LiteralPath $tmpOutDir -Filter "*.$fmt" | Select-Object -First 1
+                if ($produced) {
+                  Atomic-MoveFile -TempPath $produced.FullName -DestPath $DestPath
+                  $script:ExportModeTag = 'libreoffice'
+                  return 'libreoffice'
+                }
               }
+              $errSummary = if ($errTask.IsCompletedSuccessfully -and $errTask.Result) { ($errTask.Result.Trim() -replace '[\r\n]+', ' ') } else { '' }
+              if ($errSummary.Length -gt 240) { $errSummary = $errSummary.Substring(0, 240) }
+              $script:BackendErrors += ("LibreOffice exited $exitCode" + $(if ($errSummary) { ": $errSummary" } else { '' }))
             }
-            $script:BackendErrors += "LibreOffice exited $($p.ExitCode)"
           } finally {
             Remove-Item -LiteralPath $tmpOutDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $loProfileDir -Recurse -Force -ErrorAction SilentlyContinue
           }
         } catch {
           $script:BackendErrors += "LibreOffice: $($_.Exception.Message)"

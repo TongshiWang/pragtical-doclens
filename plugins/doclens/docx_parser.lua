@@ -428,6 +428,28 @@ function parser.unzip(docx_path, out_dir, limits)
   rm_rf(tmp_dir)
   common.mkdirp(tmp_dir)
 
+  local function drain_proc_stderr(proc, into, max_bytes)
+    if not proc or type(proc.read_stderr) ~= "function" then return end
+    local cap = max_bytes or 65536
+    local total = 0
+    for _, s in ipairs(into) do total = total + #s end
+    for _ = 1, 64 do
+      if total >= cap then break end
+      local ok_e, chunk = pcall(proc.read_stderr, proc, 4096)
+      if ok_e and type(chunk) == "string" and #chunk > 0 then
+        into[#into + 1] = chunk
+        total = total + #chunk
+      else
+        break
+      end
+    end
+  end
+
+  local proc_opts = {
+    stdin = process.REDIRECT_DISCARD,
+    stdout = process.REDIRECT_DISCARD,
+    stderr = process.REDIRECT_PIPE,
+  }
   local cmd
   if PLATFORM == "Windows" then
     local win_src = docx_path:gsub("/", "\\")
@@ -436,9 +458,9 @@ function parser.unzip(docx_path, out_dir, limits)
     cmd = { "unzip", "-oq", docx_path, "-d", tmp_dir }
   end
 
-  local proc, err = process.start(cmd)
+  local proc, err = process.start(cmd, proc_opts)
   if not proc and PLATFORM ~= "Windows" then
-    proc, err = process.start({ "tar", "-xf", docx_path, "-C", tmp_dir })
+    proc, err = process.start({ "tar", "-xf", docx_path, "-C", tmp_dir }, proc_opts)
   end
   if not proc then
     rm_rf(tmp_dir)
@@ -446,8 +468,10 @@ function parser.unzip(docx_path, out_dir, limits)
   end
   local timeout_sec = (limits and tonumber(limits.timeout_sec)) or 30
   local deadline = system.get_time() + timeout_sec
+  local err_chunks = {}
   local rc
   while true do
+    drain_proc_stderr(proc, err_chunks, 65536)
     rc = proc:wait(0)
     if rc ~= nil then
       break
@@ -466,7 +490,18 @@ function parser.unzip(docx_path, out_dir, limits)
     end
   end
   if rc ~= 0 then
-    local stderr = proc.stderr and proc.stderr:read("all") or ""
+    drain_proc_stderr(proc, err_chunks, 65536)
+    if #err_chunks == 0 and proc.stderr and type(proc.stderr.read) == "function" then
+      for _ = 1, 16 do
+        local ok_e, chunk = pcall(proc.stderr.read, proc.stderr, 4096)
+        if ok_e and type(chunk) == "string" and #chunk > 0 then
+          err_chunks[#err_chunks + 1] = chunk
+        else
+          break
+        end
+      end
+    end
+    local stderr = table.concat(err_chunks)
     rm_rf(tmp_dir)
     return false, string.format("archive extraction failed (exit %s): %s", tostring(rc), stderr)
   end

@@ -371,6 +371,31 @@ local function kill_owned_com_pid(pid)
   })
 end
 
+local function drain_proc_stderr(proc)
+  if not proc then return "" end
+  local errs = {}
+  if type(proc.read_stderr) == "function" then
+    for _ = 1, 32 do
+      local ok_e, chunk = pcall(proc.read_stderr, proc, 4096)
+      if ok_e and type(chunk) == "string" and #chunk > 0 then
+        errs[#errs + 1] = chunk
+      else
+        break
+      end
+    end
+  elseif proc.stderr and type(proc.stderr.read) == "function" then
+    for _ = 1, 32 do
+      local ok_e, chunk = pcall(proc.stderr.read, proc.stderr, 4096)
+      if ok_e and type(chunk) == "string" and #chunk > 0 then
+        errs[#errs + 1] = chunk
+      else
+        break
+      end
+    end
+  end
+  return table.concat(errs)
+end
+
 --------------------------------------------------------------------------------
 -- One-shot PowerShell Helper Execution with Cancellation & Timeouts
 --------------------------------------------------------------------------------
@@ -489,10 +514,7 @@ local function run_win_helper(job, opts, handle)
   local rc = proc:wait(15000)
   if handle then handle.proc = nil end
   local res = final_res or read_json(result_file)
-  local stderr_txt = ""
-  if not res and proc.stderr then
-    stderr_txt = proc.stderr:read("all") or ""
-  end
+  local stderr_txt = (not res) and drain_proc_stderr(proc) or ""
   pcall(os.remove, job_file)
   pcall(os.remove, result_file)
 
@@ -627,15 +649,15 @@ local function ensure_pdf_worker()
     local ok_r, line = pcall(proc.stdout.read, proc.stdout, "line", { timeout = math.min(0.25, math.max(0.05, remaining)), scan = 0.02 })
     if not ok_r then
       if not (type(line) == "string" and line:find("timeout expired", 1, true)) then
-        local stderr_txt = proc.stderr and proc.stderr:read("all") or ""
         pcall(proc.kill, proc)
         pcall(proc.wait, proc, 400)
+        local stderr_txt = drain_proc_stderr(proc)
         return false, "worker startup read error: " .. tostring(line) .. " " .. stderr_txt
       end
     elseif not line then
-      local stderr_txt = proc.stderr and proc.stderr:read("all") or ""
       pcall(proc.kill, proc)
       pcall(proc.wait, proc, 400)
+      local stderr_txt = drain_proc_stderr(proc)
       return false, "worker exited during startup: " .. stderr_txt
     else
       line = line:gsub("[\r\n]+$", "")
@@ -1043,6 +1065,60 @@ local function wait_proc_cancellable(proc, timeout_ms, handle)
   end
 end
 
+local function run_cmd_capture_stdout(argv, timeout_ms, handle)
+  local proc = process.start(argv, {
+    stdin = process.REDIRECT_DISCARD,
+    stdout = process.REDIRECT_PIPE,
+    stderr = process.REDIRECT_DISCARD,
+  })
+  if not proc then return nil, "" end
+  if handle then handle.proc = proc end
+  local start = system.get_time()
+  local timeout_sec = (timeout_ms or 30000) / 1000
+  local chunks = {}
+
+  local function drain_stdout()
+    local read_any = false
+    for _ = 1, 64 do
+      local ok_r, chunk = pcall(proc.read_stdout, proc, 8192)
+      if ok_r and type(chunk) == "string" and #chunk > 0 then
+        chunks[#chunks + 1] = chunk
+        read_any = true
+      else
+        break
+      end
+    end
+    return read_any
+  end
+
+  local rc
+  while true do
+    if handle and handle.cancelled then
+      pcall(proc.kill, proc)
+      pcall(proc.wait, proc, 500)
+      if handle then handle.proc = nil end
+      return nil, ""
+    end
+    local read_any = drain_stdout()
+    local status = proc:wait(0)
+    if status ~= nil then
+      drain_stdout()
+      rc = status
+      break
+    end
+    if system.get_time() - start >= timeout_sec then
+      pcall(proc.kill, proc)
+      pcall(proc.wait, proc, 500)
+      if handle then handle.proc = nil end
+      return nil, table.concat(chunks)
+    end
+    yield_wait(read_any and 0.002 or 0.01)
+  end
+
+  if handle then handle.proc = nil end
+  return rc, table.concat(chunks)
+end
+
 local function find_unix_converter(pref)
   local tools = { "soffice", "libreoffice" }
   if pref == "libreoffice" or pref == "auto" then
@@ -1072,17 +1148,22 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, op
       return nil, "LibreOffice (soffice) is required for Exact Layout mode on this OS."
     end
     local tmp_out = common.dirname(out_pdf) .. PATHSEP .. "lo_" .. next_id("u")
+    local lo_prof = tmp_out .. "_prof"
     common.mkdirp(tmp_out)
+    common.mkdirp(lo_prof)
+    local lo_uri = "file://" .. lo_prof:gsub(" ", "%%20")
     local p, err = process.start({
-      soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", tmp_out, path
+      soffice, "--headless", "--norestore", "--nofirststartwizard", "-env:UserInstallation=" .. lo_uri, "--convert-to", "pdf", "--outdir", tmp_out, path
     })
     if not p then
       rm_rf(tmp_out)
+      rm_rf(lo_prof)
       return nil, err
     end
     local rc, werr = wait_proc_cancellable(p, 120000, handle)
     if rc ~= 0 then
       rm_rf(tmp_out)
+      rm_rf(lo_prof)
       return nil, werr == "cancelled" and "cancelled" or "LibreOffice PDF conversion failed."
     end
     local produced
@@ -1094,11 +1175,13 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, op
     end
     if not produced then
       rm_rf(tmp_out)
+      rm_rf(lo_prof)
       return nil, "LibreOffice produced no PDF file."
     end
     pcall(os.remove, out_pdf)
     os.rename(produced, out_pdf)
     rm_rf(tmp_out)
+    rm_rf(lo_prof)
     used_backend = "libreoffice"
     if opts.on_progress then
       pcall(opts.on_progress, { event = "stage", stage = "pdf_ready", percent = 55 })
@@ -1187,27 +1270,77 @@ local function is_valid_pdf_meta(meta, expected_sig, pdf_file, expected_markup)
   return true
 end
 
+local function parse_mutool_box_attrs(line)
+  local l = tonumber(line:match('l="([^"]+)"'))
+  local b = tonumber(line:match('b="([^"]+)"'))
+  local r = tonumber(line:match('r="([^"]+)"'))
+  local t = tonumber(line:match('t="([^"]+)"'))
+  if l and b and r and t then
+    local w = math.floor(math.abs(r - l) * 100 + 0.5) / 100
+    local h = math.floor(math.abs(t - b) * 100 + 0.5) / 100
+    if w > 0 and h > 0 then
+      return { w = w, h = h }
+    end
+  end
+  return nil
+end
+
 local function unix_inspect_pdf_sizes(pdf_path, handle)
-  local p = process.start({ "pdfinfo", "-f", "1", "-l", "10000", pdf_path })
-  if not p then return nil end
-  local rc = wait_proc_cancellable(p, 30000, handle)
-  if rc ~= 0 or not p.stdout then return nil end
-  local out = p.stdout:read("all") or ""
   local page_sizes = {}
-  local cur_page = 0
-  for line in out:gmatch("[^\r\n]+") do
-    local pnum, w, h = line:match("^Page%s+(%d+)%s+size:%s*([%d.]+)%s+x%s+([%d.]+)")
-    if pnum and w and h then
-      page_sizes[tonumber(pnum)] = { page = tonumber(pnum), w = tonumber(w), h = tonumber(h) }
-    else
-      local np = line:match("^Pages:%s*(%d+)")
-      if np then cur_page = tonumber(np) or 0 end
-      local sw, sh = line:match("^Page%s+size:%s*([%d.]+)%s+x%s+([%d.]+)")
-      if sw and sh and #page_sizes == 0 and cur_page == 1 then
-        page_sizes[1] = { page = 1, w = tonumber(sw), h = tonumber(sh) }
+  local rc, out = run_cmd_capture_stdout({ "pdfinfo", "-f", "1", "-l", "10000", pdf_path }, 30000, handle)
+  if rc == 0 and out and out ~= "" then
+    local cur_page = 0
+    for line in out:gmatch("[^\r\n]+") do
+      local pnum, w, h = line:match("^Page%s+(%d+)%s+size:%s*([%d.]+)%s+x%s+([%d.]+)")
+      if pnum and w and h then
+        page_sizes[tonumber(pnum)] = { page = tonumber(pnum), w = tonumber(w), h = tonumber(h) }
+      else
+        local pnum_r, rot = line:match("^Page%s+(%d+)%s+rot:%s*(-?%d+)")
+        if pnum_r and rot then
+          local ps = page_sizes[tonumber(pnum_r)]
+          if ps and (math.abs(tonumber(rot) or 0) % 180) == 90 then
+            ps.w, ps.h = ps.h, ps.w
+          end
+        else
+          local np = line:match("^Pages:%s*(%d+)")
+          if np then cur_page = tonumber(np) or 0 end
+          local sw, sh = line:match("^Page%s+size:%s*([%d.]+)%s+x%s+([%d.]+)")
+          if sw and sh and #page_sizes == 0 and cur_page == 1 then
+            page_sizes[1] = { page = 1, w = tonumber(sw), h = tonumber(sh) }
+          end
+        end
       end
     end
   end
+
+  if #page_sizes == 0 and not (handle and handle.cancelled) then
+    local mrc, mout = run_cmd_capture_stdout({ "mutool", "pages", pdf_path }, 30000, handle)
+    if mrc == 0 and mout and mout ~= "" then
+      local cur_pnum, crop_box, media_box
+      for line in mout:gmatch("[^\r\n]+") do
+        local pn = line:match('<page%s+pagenum="(%d+)"')
+        if pn then
+          cur_pnum = tonumber(pn)
+          crop_box, media_box = nil, nil
+        elseif cur_pnum and line:find("<CropBox", 1, true) then
+          crop_box = parse_mutool_box_attrs(line) or crop_box
+        elseif cur_pnum and line:find("<MediaBox", 1, true) then
+          media_box = parse_mutool_box_attrs(line) or media_box
+        elseif cur_pnum and line:find("</page>", 1, true) then
+          local box = crop_box or media_box
+          if box then
+            page_sizes[cur_pnum] = { page = cur_pnum, w = box.w, h = box.h }
+          end
+          cur_pnum = nil
+        end
+      end
+      if cur_pnum and not page_sizes[cur_pnum] then
+        local box = crop_box or media_box
+        if box then page_sizes[cur_pnum] = { page = cur_pnum, w = box.w, h = box.h } end
+      end
+    end
+  end
+
   if #page_sizes > 0 then
     return {
       ok = true,
@@ -1357,17 +1490,21 @@ function backend.prepare_pdf(path, opts, callback)
           return
         end
         local tmp_out = doc_cache .. PATHSEP .. "lo_" .. next_id("u")
+        local lo_prof = tmp_out .. "_prof"
         common.mkdirp(tmp_out)
+        common.mkdirp(lo_prof)
+        local lo_uri = "file://" .. lo_prof:gsub(" ", "%%20")
         if opts.on_progress then
           pcall(opts.on_progress, { event = "stage", stage = "exporting_pdf", indeterminate = true })
         end
         local p, perr = process.start({
-          soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", tmp_out, path
+          soffice, "--headless", "--norestore", "--nofirststartwizard", "-env:UserInstallation=" .. lo_uri, "--convert-to", "pdf", "--outdir", tmp_out, path
         })
         local rc = p and wait_proc_cancellable(p, 120000, handle)
         release_office_slot(handle)
         if handle.cancelled then
           rm_rf(tmp_out)
+          rm_rf(lo_prof)
           return
         end
         if rc == 0 then
@@ -1384,6 +1521,7 @@ function backend.prepare_pdf(path, opts, callback)
           end
         end
         rm_rf(tmp_out)
+        rm_rf(lo_prof)
         if not system.get_file_info(out_pdf) then
           callback(nil, perr or "LibreOffice PDF conversion failed.")
           return
@@ -1391,7 +1529,7 @@ function backend.prepare_pdf(path, opts, callback)
       end
       res = unix_inspect_pdf_sizes(out_pdf, handle)
       if not res then
-        err = "Failed to inspect PDF page dimensions (install poppler-utils / pdfinfo)."
+        err = "Failed to inspect PDF page dimensions (install poppler-utils or mupdf-tools)."
       end
       if not is_pdf and res then res.backend = "libreoffice" end
     end
@@ -1859,14 +1997,18 @@ local function convert_office_intermediate(path, opts, spec, callback)
         return
       end
       local tmp_dir = doc_cache .. PATHSEP .. spec.tmp_prefix .. "_" .. next_id("conv")
+      local lo_prof = tmp_dir .. "_prof"
       common.mkdirp(tmp_dir)
+      common.mkdirp(lo_prof)
+      local lo_uri = "file://" .. lo_prof:gsub(" ", "%%20")
       local p = process.start({
-        soffice, "--headless", "--norestore", "--convert-to", spec.unix_fmt, "--outdir", tmp_dir, path
+        soffice, "--headless", "--norestore", "--nofirststartwizard", "-env:UserInstallation=" .. lo_uri, "--convert-to", spec.unix_fmt, "--outdir", tmp_dir, path
       })
       local rc = p and wait_proc_cancellable(p, 120000, handle)
       release_office_slot(handle)
       if handle.cancelled then
         rm_rf(tmp_dir)
+        rm_rf(lo_prof)
         return
       end
       if rc == 0 then
@@ -1883,6 +2025,7 @@ local function convert_office_intermediate(path, opts, spec, callback)
           os.rename(produced, out_file)
         end
         rm_rf(tmp_dir)
+        rm_rf(lo_prof)
         local finfo = system.get_file_info(out_file)
         if finfo and finfo.type == "file" and (finfo.size or 0) > 0 then
           write_json_atomic(meta_file, {
@@ -1898,6 +2041,7 @@ local function convert_office_intermediate(path, opts, spec, callback)
         end
       else
         rm_rf(tmp_dir)
+        rm_rf(lo_prof)
       end
       callback(nil, "LibreOffice conversion to ." .. spec.unix_fmt .. " failed.")
     end

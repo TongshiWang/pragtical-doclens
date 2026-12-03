@@ -5,7 +5,7 @@
 [![Pragtical mod-version](https://img.shields.io/badge/Pragtical-mod--version%203-3574F0.svg)](https://pragtical.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**DocLens（文档双镜）** 是为 [Pragtical](https://pragtical.dev/) 打造的 **Windows 优先、跨平台渐进兼容** 双模式文档阅读插件（**目前仅在 Windows 11 系统完成实机验收；Windows 10、Linux 及 macOS 回退路径 `soffice` / `pdftoppm` / `mutool` 尚未经过真机验证**），支持直接在编辑器标签页内查看 **Word/文本文档（`.docx`/`.doc`/`.docm`/`.dot`/`.dotx`/`.dotm`/`.rtf`/`.odt`/`.wps`/`.wpt`）**、**演示文稿（`.pptx`/`.ppt`/`.ppsx`/`.pps`/`.odp`）** 与 **PDF（`.pdf`）** 文档，免去内置浏览器/CEF 上百兆体积，兼顾毫秒级护眼流式阅读、跨模式锚点/幻灯片同步与原版打印版式核对：
+**DocLens（文档双镜）** 是为 [Pragtical](https://pragtical.dev/) 打造的 **Windows 优先、跨平台兼容** 双模式文档阅读插件（**已在 Windows 11 实机完成 MS Office / WPS Office 12 / LibreOffice / WinRT 全后端验收，并已在 Linux `Ubuntu 24.04` WSL2 完成 LibreOffice / Poppler / 独立 MuPDF `mutool` 实机测试及获上游维护者 Linux `.odt`/`.pdf` 实测确认；Windows 10 与 macOS 尚未经过真机验证**），支持直接在编辑器标签页内查看 **Word/文本文档（`.docx`/`.doc`/`.docm`/`.dot`/`.dotx`/`.dotm`/`.rtf`/`.odt`/`.wps`/`.wpt`）**、**演示文稿（`.pptx`/`.ppt`/`.ppsx`/`.pps`/`.odp`）** 与 **PDF（`.pdf`）** 文档，免去内置浏览器/CEF 上百兆体积，兼顾毫秒级护眼流式阅读、跨模式锚点/幻灯片同步与原版打印版式核对：
 
 1. **阅读模式（纯 Lua OOXML XML 解析 + 原生 `MarkdownView`）**：
    - 秒级打开、零浏览器内核开销（XML 解析与排版完全为纯 Lua，无第三方二进制依赖；ZIP 安全解包非阻塞调用系统内置 `tar` 或 Unix `unzip`/`tar`）、自动匹配当前编辑器暗色/亮色主题、窄屏分栏自动换行、直接划词复制，并支持大纲标题（含 `w:outlineLvl` 与样式 `basedOn` 继承链）、列表、表格、嵌入/浮动图片，以及 Word 文档的 **修订痕迹及批注** 切换（`{++新增++}`、`{--删除--}`、`[cN]`、`[fn:N]`）。
@@ -16,7 +16,7 @@
    - **幻灯片高度适应与垂直居中**：演示文稿在 **Fit Width（适应页面）** 模式下自动封顶视口高度并在高屏宽下垂直居中对齐，宽屏 16:9 / 4:3 页面不会被纵向裁切。
    - **常驻 Worker、高清重绘与内存预算**：Windows 复用空闲自动退出的 `Windows.Data.Pdf` 常驻 Worker（已在 Windows 11 实机验收，异常退出自动重建），放大视图直接重绘原版 PDF；按字节预算执行 **Page Canvas LRU 淘汰**（默认 `128 MiB`）并在累计淘汰每 `32 MiB` 及关闭标签页时主动回收底层 C++ Canvas 像素缓存。
    - **跨模式标题与页码锚点同步（`Ctrl+Shift+M`）**：随 Word PDF 导出提取原版标题 `(page, y_ratio)` 锚点，对演示文稿与无原生锚点场景则通过 `outline[i].page_hint` 与 `MarkdownView` 标题纵坐标分段线性插值，切页对齐稳健可靠。
-   - **安全边界与进程隔离**：OOXML 读取先经纯 Lua Central Directory + LFH 双重安全校验；Microsoft Word COM（`Word.Application`）与 PowerPoint COM（`PowerPoint.Application`）**严格使用各自独立 COM 实例**并共用全局串行队列，打开前均执行 **`AutomationSecurity = 3` 写入后回读校验（fail-closed 禁宏保护）**；WinRT PDF Worker 全局单例按请求 `id` 严格隔离回包。
+   - **安全边界与进程隔离**：OOXML 读取先经纯 Lua Central Directory + LFH 双重安全校验；Microsoft Word COM（`Word.Application`）与 PowerPoint COM（`PowerPoint.Application`）**严格使用各自独立 COM 实例**并共用全局串行队列，打开前均执行 **`AutomationSecurity = 3` 写入后回读校验（fail-closed 禁宏保护）**（WPS 中 `KWPS.Application` 支持并回读校验 `AutomationSecurity = 3`，而 `KWPP.Application` 忽略该写入并回读 `1`）；WinRT PDF Worker 全局单例按请求 `id` 严格隔离回包，全部 Lua 子进程管道读取均已彻底移除 `process.stream:read("all")`（改用非阻塞 `proc:read_stdout(8192)` / `proc:read_stderr(4096)` 轮询），在 [`pragtical/pragtical#749`](https://github.com/pragtical/pragtical/pull/749) 合入前后的 LuaJIT 版本上均可直接稳定运行。
    - **跨标签全局内存与磁盘缓存生命周期管理**：在单标签 `128 MiB` 预算之上增加 **全局多标签画布内存上限**（`global_canvas_memory_budget_mb`，默认 **`256 MiB`**，优先淘汰后台标签页并在切回时从磁盘 PNG 秒级恢复），并引入 **磁盘缓存空间上限**（`disk_cache_limit_mb`，默认 **`512 MiB`**），自动清理超限最久未访问的非活动文档缓存及遗留临时文件，手动清理同样保护已打开中的标签页。
    - **关联打开失败兜底与能力边界标注**：错误提示卡片支持 **`选择其他程序打开...`**（Windows 调用系统 `OpenAs_RunDLL`，避免已被设为默认应用时无限唤起自身）、**`在文件夹中显示`**、**`阅读模式`** 与 **`重试`**；演示文稿准确模式明确标注为**静态幻灯片版式**（不含动画、切换效果与音视频播放，演讲者备注与文字复制请使用阅读模式）。
    - 采用“零 I/O `mtime:size` 快速轮询 + 全量流式内容哈希指纹 + 版本号（`schema_version = 2`）原子写入”，安全防止误命中陈旧缓存。
@@ -30,9 +30,9 @@
 | 类别 | 扩展名 | 阅读模式 | 准确格式模式 | 依赖与已知边界 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Word / 文本（OOXML）** | **`.docx`、`.docm`、`.dotx`、`.dotm`** | ✅ 纯 Lua 原生解析（无需 Office） | ✅ Office 导出 PDF → 按需光栅化 | 加密/密码保护（OLE 容器）会被提前识别并给出中文提示；Word COM 强制 `AutomationSecurity = 3` 禁用宏。 |
-| **Word / 文本（需转换）** | **`.doc`、`.dot`、`.rtf`、`.odt`、`.wps`、`.wpt`** | ✅ 先经本机 Office 转为缓存 `.docx`，再走 Lua 解析 | ✅ 经本机 Office 导出 PDF → 按需光栅化 | `.doc`/`.dot`/`.rtf`/`.odt` 两种模式均依赖 Word / WPS / LibreOffice；`.wps`/`.wpt` 优先走 WPS COM（`KWPS`）→ LibreOffice → Word COM（未装 WPS 时仍为实验性路径）。 |
+| **Word / 文本（需转换）** | **`.doc`、`.dot`、`.rtf`、`.odt`、`.wps`、`.wpt`** | ✅ 先经本机 Office 转为缓存 `.docx`，再走 Lua 解析 | ✅ 经本机 Office 导出 PDF → 按需光栅化 | 已用真实 OLE2 二进制样本验证 `.doc`/`.dot`/`.wps`/`.wpt`；`.wps`/`.wpt` 优先走 WPS COM（`KWPS`）→ LibreOffice → Word；因无头模式 `KWPS` 打开 `.odt` 会挂起，`auto` 模式对 `.odt` 自动跳过 WPS。 |
 | **演示文稿（OOXML）** | **`.pptx`、`.ppsx`** | ✅ 纯 Lua `pptx_parser`（含幻灯片顺序、表格、图片、演讲者备注；无需 Office） | ✅ PowerPoint / WPS / LibreOffice 导出 PDF → 按需光栅化 | 加密 OLE `.pptx`/`.ppsx` 会被拦截提示；幻灯片视图自动隐藏「修订痕迹」按钮；可在设置中通过 `handle_presentations` 关闭。 |
-| **演示文稿（需转换）** | **`.ppt`、`.pps`、`.odp`** | ✅ 先经本机 Office（`SaveAs 24`）转为缓存 `.pptx`，再走 Lua 解析 | ✅ 经本机 Office 导出 PDF → 按需光栅化 | 两种模式均依赖 PowerPoint / WPS 演示 / LibreOffice；`.odp` 已完成 PowerPoint COM 真机实测，`.ppt`/`.pps` 复用同一已验证管线。 |
+| **演示文稿（需转换）** | **`.ppt`、`.pps`、`.odp`** | ✅ 先经本机 Office（`SaveAs 24`）转为缓存 `.pptx`，再走 Lua 解析 | ✅ 经本机 Office 导出 PDF → 按需光栅化 | 已用真实 OLE2 `.ppt`/`.pps` 与 `.odp` 样本实测验证；因 `KWPP` 打开 `.odp` 会报 `0xFFF40002`，`auto` 模式对 `.odp` 自动跳过 WPS。 |
 | **固定版式** | **`.pdf`** | ❌ 不适用（直达原版视图） | ✅ 直连 WinRT / `pdftoppm` / `mutool`（无需 Office） | 默认接管；可在设置中通过 `handle_pdf` 关闭。 |
 
 **明确不做 / 暂未纳入范围**：`.xlsx`/`.xls`/`.csv`、`.epub`/`.fb2`、`.ofd`、`.chm`、`.eml`、`.djvu` 及未知二进制十六进制视图（交由 Pragtical 默认行为处理）。
@@ -43,12 +43,12 @@
 
 | 运行环境与后端 | 当前验证状态 | 说明与已知限制 |
 | :--- | :--- | :--- |
-| **Windows 11 — Microsoft Word COM (`Word.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机完成全链路验收** | 实测通过 `.docx`/`.docm`/`.dotx`/`.dotm`/`.rtf`/`.odt`：无批注（`print_fast`）与带修订批注（`print_markup`）PDF 导出、中间 `.docx` 转换（`doc_to_docx`）、`AutomationSecurity = 3` 禁用宏、标题锚点提取、全局串行排队、导出取消、加密文档拦截、高倍重绘、300 页长文档压测与 Worker 自动重启。 |
-| **Windows 11 — Microsoft PowerPoint COM (`PowerPoint.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机完成全链路验收** | 实测通过 `.pptx`/`.ppsx`/`.odp`：`DisplayAlerts = 1`（`ppAlertsNone`）、`AutomationSecurity = 3`、`Presentations.Open(..., WithWindow=0)` 静默打开、PDF 导出（主路径 `SaveAs(..., 32)` + `ExportAsFixedFormat` 回退）、`.odp` → `.pptx` 中间转换、Slide 3 跨模式同步与适应高度居中布局。 |
-| **Windows — WPS Office COM (`KWPS.Application` / `KWPP.Application`) + WinRT `Windows.Data.Pdf`** | **⚠️ 已实现回退路径 — 未经实机验证** | 代码通过 `KWPS`/`KWPP` 调用对应 COM 封装（`.wps`/`.wpt` 自动优先尝试 WPS），但当前测试机未安装 WPS，未在实机环境验证。 |
-| **Windows / Linux / macOS — LibreOffice (`soffice --headless`)** | **⚠️ 已实现回退路径 — 未经实机验证** | 使用 `--headless --convert-to pdf/docx/pptx`（Linux/macOS 配合 `pdftoppm` 或 `mutool`）；中文字体回退与分页细节可能与 Microsoft Office 有差异，且不支持 Word 原生批注气泡。 |
+| **Windows 11 — Microsoft Word COM (`Word.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机完成全链路验收** | 实测通过 `.docx`/`.doc`/`.docm`/`.dot`/`.dotx`/`.dotm`/`.rtf`/`.odt`：无批注（`print_fast`）与带修订批注（`print_markup`）PDF 导出、中间 `.docx` 转换（`doc_to_docx`）、`AutomationSecurity = 3` 禁用宏、标题锚点提取、全局串行排队、导出取消、加密文档拦截、高倍重绘、300 页长文档压测与 Worker 自动重启。 |
+| **Windows 11 — Microsoft PowerPoint COM (`PowerPoint.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机完成全链路验收** | 实测通过 `.pptx`/`.ppt`/`.ppsx`/`.pps`/`.odp`：`DisplayAlerts = 1`（`ppAlertsNone`）、`AutomationSecurity = 3`、`Presentations.Open(..., WithWindow=0)` 静默打开、PDF 导出（主路径 `SaveAs(..., 32)` + `ExportAsFixedFormat` 回退）、`.ppt`/`.pps`/`.odp` → `.pptx` 中间转换、Slide 3 跨模式同步与适应高度居中布局。 |
+| **Windows 11 — WPS Office COM (`KWPS.Application` / `KWPP.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机验收（WPS 12.1.0）** | 实测通过 `.wps`/`.wpt`/`.docx`/`.doc`/`.rtf`（`KWPS`）与 `.pptx`/`.ppt`/`.ppsx`/`.pps`（`KWPP`），含 Prometheus 多进程宿主+子进程 PID 追踪与零残留退出。已知边界：`KWPS` 支持 `AutomationSecurity = 3`，而 `KWPP` 忽略该写入（读回 `1`）；`KWPS` 无头打开 `.odt` 挂起、`KWPP` 打开 `.odp` 报 `0xFFF40002`，因此 `auto` 模式会自动跳过 WPS，显式指定 `wps` 时快速报错返回。 |
+| **Windows 11 & Linux (`Ubuntu 24.04` WSL2) — LibreOffice (`soffice --headless`) + WinRT / Poppler / MuPDF** | **✅ 已在 Windows 11 与 Linux WSL2 实测（macOS 未测）** | Windows 11 实测 `LibreOffice 26.8.3.1` 全格式通过（采用短临时目录 `%TEMP%\dl_lo_*` 隔离配置避免 `MAX_PATH` 静默失败）；`Ubuntu 24.04` WSL2（`Pragtical 3.16.0-jit`）实测通过 `LibreOffice 24.2.7.2`、`pdfinfo`/`pdftoppm` 及无 Poppler 时的独立 `mutool pages`/`mutool draw`，且获上游维护者 Linux 真机确认 `.odt`/`.pdf` 正常。中文字体回退与分页细节可能与 MS Office 存在差异，且不支持 Word 原生批注气泡。 |
 
-> **平台实机验证说明**：本项目的所有自动化测试、COM / WinRT 导出与真实桌面 GUI 验收**仅在 Windows 11 系统实机完成**；**Windows 10、Linux 与 macOS 均未经真机验证**（包括阅读模式在 Unix 下的 `unzip`/`tar`、LibreOffice `soffice --headless`、`pdftoppm`/`mutool` 及 Windows WPS COM 回退路径）。
+> **平台实机验证说明**：实机测试已覆盖 **Windows 11**（真实桌面 GUI + MS Word/PowerPoint/WPS COM + LibreOffice + WinRT）与 **Linux**（`Ubuntu 24.04` WSL2 无头自动化测试 + 维护者 Linux 真机确认 `.odt`/`.pdf`）。**Windows 10 与 macOS 尚未经过真机验证。**
 
 ---
 
@@ -93,6 +93,19 @@
 
 ## 安装与 Windows 关联设置
 
+### 方式一：通过 PPM / 官方插件管理器安装（推荐，全平台适用）
+
+现已正式收录进 [`pragtical/plugins`](https://github.com/pragtical/plugins) 官方插件目录！一行命令即可安装：
+
+```sh
+ppm install doclens
+```
+
+- 也可以直接在 Pragtical 中打开 **工具 > 插件管理器 (Plugin Manager)**，搜索 **`doclens`** 一键安装。
+- *（可选）* 如需跟踪 `main` 分支最新提交，可先执行 `ppm repo add https://github.com/TongshiWang/pragtical-doclens.git:main`。
+
+### 方式二：PowerShell 脚本安装（Windows）
+
 ```powershell
 # 安装插件到 Pragtical USERDIR
 .\install.ps1
@@ -104,7 +117,11 @@
 .\uninstall.ps1 -PurgeCache
 ```
 
-*(注册关联脚本仅把 Pragtical 写入合法的“打开方式/默认应用”可选列表，不会强行抢占你当前的默认 Word/PDF 程序；想设成系统默认时只需在 Windows 右键“打开方式 → 始终”或在系统设置中选择 Pragtical 即可。)*
+*(注册关联脚本仅写入 `OpenWithProgids`、`SupportedTypes` 与 `Capabilities\FileAssociations`，把 Pragtical 加入合法的“打开方式/默认应用”候选列表，不会强行抢占你当前的默认 Word/PDF 程序；想设成系统默认时只需在 Windows 右键“打开方式 → 始终”或在系统设置中选择 Pragtical 即可。)*
+
+### 方式三：手动安装
+
+将本仓库中的 `plugins/doclens/` 复制到 `<USERDIR>/plugins/doclens/` 后重启 Pragtical。
 
 ---
 

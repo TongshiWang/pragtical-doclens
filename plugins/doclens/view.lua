@@ -2029,7 +2029,7 @@ function DocLensView.reveal_in_folder(path)
   if not path or path == "" then return end
   if PLATFORM == "Windows" then
     local win_path = path:gsub("/", "\\")
-    process.start({ "explorer.exe", "/select," .. win_path }, {
+    process.start({ "explorer.exe", "/select,", win_path }, {
       stdin = process.REDIRECT_DISCARD,
       stdout = process.REDIRECT_DISCARD,
       stderr = process.REDIRECT_DISCARD,

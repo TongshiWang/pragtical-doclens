@@ -45,6 +45,11 @@ if (-not (Test-Path -LiteralPath $supported)) {
 }
 foreach ($ext in $exts) {
   New-ItemProperty -Path $supported -Name $ext -Value '' -PropertyType String -Force | Out-Null
+  $owp = "HKCU:\Software\Classes\$ext\OpenWithProgids"
+  if (-not (Test-Path -LiteralPath $owp)) {
+    New-Item -Path $owp -Force | Out-Null
+  }
+  New-ItemProperty -LiteralPath $owp -Name 'Pragtical.File' -Value '' -PropertyType String -Force | Out-Null
 }
 
 $regApps = 'HKCU:\Software\RegisteredApplications'
