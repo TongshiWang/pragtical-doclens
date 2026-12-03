@@ -20,7 +20,7 @@ config.plugins.doclens = common.merge({
   os_open_mode = "default",
   show_revisions = false,
   exact_backend = "auto",
-  render_scale = "2.0",
+  render_scale = "1.5",
   auto_reload = true,
   handle_pdf = true,
 }, config.plugins.doclens)
@@ -368,9 +368,9 @@ config.plugins.doclens.config_spec = {
     description = "HiDPI rasterization scale for Exact Layout pages (higher is sharper).",
     path = "render_scale",
     type = "selection",
-    default = "2.0",
+    default = "1.5",
     values = {
-      { "Standard (1.5x)", "1.5" },
+      { "Standard / Fast (1.5x)", "1.5" },
       { "High DPI (2.0x)", "2.0" },
       { "Ultra Crisp (2.5x)", "2.5" },
     },

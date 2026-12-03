@@ -2,6 +2,7 @@
 local core = require "core"
 local common = require "core.common"
 local config = require "core.config"
+local keymap = require "core.keymap"
 local style = require "core.style"
 local View = require "core.view"
 local MarkdownView = require "core.markdownview"
@@ -132,6 +133,15 @@ function DocLensView:new(path, opts)
   self.error_message = nil
   self.load_generation = 0
 
+  -- Live progress state
+  self.progress_pct = 0
+  self.display_progress = 0
+  self.progress_stage = ""
+  self.progress_page = 0
+  self.progress_total = 0
+  self.progress_start_time = 0
+  self.bg_rendering = false
+
   -- Reading mode state
   self.unzip_dir = nil
   self.converted_docx = nil
@@ -142,6 +152,7 @@ function DocLensView:new(path, opts)
 
   -- Exact layout mode state
   self.exact_pages = {}
+  self.exact_pages_map = {}
   self.exact_backend_used = nil
   self.exact_cache_hit = false
   self.exact_ready = false
@@ -321,6 +332,7 @@ function DocLensView:load_reading_mode(force)
   local gen = self.load_generation + 1
   self.load_generation = gen
   self.error_message = nil
+  self.bg_rendering = false
 
   local fmt = docx_parser.detect_format(self.path)
   if self.ext == "docx" and fmt == "ole" then
@@ -332,6 +344,10 @@ function DocLensView:load_reading_mode(force)
 
   self.loading = true
   self.loading_message = tr("Loading Reading Mode...")
+  self.progress_pct = 20
+  self.display_progress = 20
+  self.progress_stage = "reading"
+  self.progress_start_time = system.get_time()
   core.redraw = true
 
   local cfg = self:get_config()
@@ -340,6 +356,7 @@ function DocLensView:load_reading_mode(force)
     local source_docx = self.path
     if self.ext == "doc" then
       self.loading_message = tr("Converting legacy .doc for Reading Mode...")
+      self.progress_stage = "exporting_pdf"
       core.redraw = true
       local done, conv_path, conv_err = false, nil, nil
       exact_backend.convert_doc_to_docx(self.path, {
@@ -366,6 +383,7 @@ function DocLensView:load_reading_mode(force)
     local ok, err = self:parse_and_mount_docx(source_docx, force)
     if self.load_generation ~= gen then return end
     self.loading = false
+    self.progress_pct = 100
     if not ok then
       self.error_message = err or tr("Failed to parse document.")
     elseif self.pending_scroll_ratio then
@@ -382,28 +400,110 @@ function DocLensView:load_reading_mode(force)
   end)
 end
 
+function DocLensView:upsert_exact_page(page_num, page_path)
+  if not page_num or not page_path then return false end
+  if self.exact_pages_map[page_num] then return true end
+  local img, lerr = canvas.load_image(page_path)
+  if not img then
+    core.warn("DocLens: failed to load page image %s: %s", tostring(page_path), tostring(lerr))
+    return false
+  end
+  local iw, ih = img:get_size()
+  local rec = {
+    index = page_num,
+    path = page_path,
+    image = img,
+    orig_w = iw,
+    orig_h = ih,
+    target_w = iw,
+    target_h = ih,
+    scaled_image = nil,
+    scaled_w = 0,
+    scaled_h = 0,
+    y_offset = 0,
+  }
+  self.exact_pages_map[page_num] = rec
+  local ordered = {}
+  for _, p in pairs(self.exact_pages_map) do
+    ordered[#ordered + 1] = p
+  end
+  table.sort(ordered, function(a, b) return a.index < b.index end)
+  self.exact_pages = ordered
+  return true
+end
+
+function DocLensView:describe_progress_stage(stage)
+  if stage == "starting" then
+    return tr("Launching Office engine...")
+  elseif stage == "exporting_pdf" then
+    return tr("Exporting high-fidelity PDF...")
+  elseif stage == "pdf_ready" or stage == "rendering_pages" then
+    if (self.progress_total or 0) > 0 then
+      return string.format("%s %d / %d", tr("Rendering page"), math.max(1, self.progress_page or 0), self.progress_total)
+    end
+    return tr("Rendering PDF pages...")
+  end
+  return self.is_pdf and tr("Rendering PDF pages...") or tr("Rendering Exact Layout via Office/PDF...")
+end
+
 function DocLensView:load_exact_mode(force)
   local gen = self.load_generation + 1
   self.load_generation = gen
   self.error_message = nil
   self.loading = true
-  self.loading_message = self.is_pdf
-    and tr("Rendering PDF pages...")
-    or tr("Rendering Exact Layout via Office/PDF...")
+  self.bg_rendering = true
+  self.exact_ready = false
+  self.exact_pages = {}
+  self.exact_pages_map = {}
+
+  self.progress_pct = 5
+  self.display_progress = 5
+  self.progress_stage = self.is_pdf and "pdf_ready" or "starting"
+  self.progress_page = 0
+  self.progress_total = 0
+  self.progress_start_time = system.get_time()
+  self.loading_message = self:describe_progress_stage(self.progress_stage)
   core.redraw = true
 
   local cfg = self:get_config()
-  local render_scale = tonumber(cfg.render_scale) or 2.0
+  local render_scale = tonumber(cfg.render_scale) or 1.5
 
   exact_backend.prepare_exact(self.path, {
     scale = render_scale,
     backend = cfg.exact_backend or "auto",
     force = force,
+    on_progress = function(ev)
+      if self.load_generation ~= gen then return end
+      if ev.stage then self.progress_stage = ev.stage end
+      if ev.backend then self.exact_backend_used = ev.backend end
+      if ev.page_count then self.progress_total = ev.page_count end
+      if ev.page then self.progress_page = math.max(self.progress_page or 0, ev.page) end
+      if ev.percent then self.progress_pct = math.max(self.progress_pct or 0, ev.percent) end
+      self.loading_message = self:describe_progress_stage(self.progress_stage)
+      core.redraw = true
+    end,
+    on_page = function(ev)
+      if self.load_generation ~= gen then return end
+      if self:upsert_exact_page(ev.page, ev.path) then
+        self.exact_ready = true
+        self.loading = false
+        self:layout_exact_pages()
+        if ev.page == 1 and self.pending_scroll_ratio and self.progress_total == 1 then
+          self:apply_scroll_ratio(self.pending_scroll_ratio)
+        end
+        core.redraw = true
+      end
+    end,
   }, function(res, err)
     if self.load_generation ~= gen then return end
+    self.bg_rendering = false
+    self.progress_pct = 100
+    self.display_progress = 100
     if not res then
       self.loading = false
-      self.error_message = err or tr("Exact Layout rendering failed.")
+      if #self.exact_pages == 0 then
+        self.error_message = err or tr("Exact Layout rendering failed.")
+      end
       core.redraw = true
       return
     end
@@ -412,35 +512,20 @@ function DocLensView:load_exact_mode(force)
     self.exact_cache_hit = res.cache_hit == true
 
     core.add_thread(function()
-      local pages = {}
       for _, pinfo in ipairs(res.pages or {}) do
         if self.load_generation ~= gen then return end
-        local img, lerr = canvas.load_image(pinfo.path)
-        if img then
-          local iw, ih = img:get_size()
-          pages[#pages + 1] = {
-            index = #pages + 1,
-            path = pinfo.path,
-            image = img,
-            orig_w = iw,
-            orig_h = ih,
-            scaled_image = nil,
-            scaled_w = 0,
-            scaled_h = 0,
-            y_offset = 0,
-          }
-        else
-          core.warn("DocLens: failed to load page image %s: %s", tostring(pinfo.path), tostring(lerr))
+        local pnum = pinfo.page or (#self.exact_pages + 1)
+        if not self.exact_pages_map[pnum] then
+          self:upsert_exact_page(pnum, pinfo.path)
+          coroutine.yield(0)
         end
-        coroutine.yield(0)
       end
 
       if self.load_generation ~= gen then return end
       self.loading = false
-      if #pages == 0 then
+      if #self.exact_pages == 0 then
         self.error_message = tr("No rendered pages could be loaded.")
       else
-        self.exact_pages = pages
         self.exact_ready = true
         self:layout_exact_pages()
         if self.pending_scroll_ratio then
@@ -475,6 +560,7 @@ function DocLensView:set_mode(target_mode)
   if target_mode == "reading" and self.reading_ready and self.md_view then
     self.error_message = nil
     self.loading = false
+    self.bg_rendering = false
     self:sync_md_geometry()
     self:apply_scroll_ratio(self.pending_scroll_ratio)
   elseif target_mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
@@ -513,9 +599,11 @@ function DocLensView:reload(force)
   self.reading_ready = false
   self.exact_ready = false
   self.exact_pages = {}
+  self.exact_pages_map = {}
   self:load_current_mode(force ~= false)
 end
 
+-- Fast geometry pass only; actual image:scaled(...) runs lazily for visible pages in draw_exact_pages()
 function DocLensView:layout_exact_pages()
   if #self.exact_pages == 0 then
     self.exact_content_w = 0
@@ -544,15 +632,12 @@ function DocLensView:layout_exact_pages()
     local target_h = common.clamp(common.round(target_w * ratio), 80, 6400)
     target_w = common.round(target_h / ratio)
 
-    if p.scaled_w ~= target_w or p.scaled_h ~= target_h or not p.scaled_image then
-      if target_w == p.orig_w and target_h == p.orig_h then
-        p.scaled_image = p.image
-      else
-        local ok_s, scaled = pcall(function() return p.image:scaled(target_w, target_h, "linear") end)
-        p.scaled_image = (ok_s and scaled) or p.image:scaled(target_w, target_h, "nearest")
+    if p.target_w ~= target_w or p.target_h ~= target_h then
+      p.target_w = target_w
+      p.target_h = target_h
+      if p.scaled_w ~= target_w or p.scaled_h ~= target_h then
+        p.scaled_image = nil
       end
-      p.scaled_w = target_w
-      p.scaled_h = target_h
     end
 
     p.y_offset = cur_y
@@ -564,12 +649,28 @@ function DocLensView:layout_exact_pages()
   self.exact_content_h = cur_y - gap_y + pad_y
 end
 
+function DocLensView:ensure_page_scaled(p)
+  local tw, th = p.target_w or p.orig_w, p.target_h or p.orig_h
+  if p.scaled_image and p.scaled_w == tw and p.scaled_h == th then
+    return p.scaled_image
+  end
+  if tw == p.orig_w and th == p.orig_h then
+    p.scaled_image = p.image
+  else
+    local ok_s, scaled = pcall(function() return p.image:scaled(tw, th, "linear") end)
+    p.scaled_image = (ok_s and scaled) or p.image:scaled(tw, th, "nearest")
+  end
+  p.scaled_w = tw
+  p.scaled_h = th
+  return p.scaled_image
+end
+
 function DocLensView:zoom_in()
   if self.mode ~= "exact" then return end
   if self.zoom_mode == "fit" and self.exact_pages[1] then
     local p = self.exact_pages[1]
     local base_display_w = math.min(p.orig_w, common.round(794 * SCALE))
-    self.zoom_scale = common.clamp((p.scaled_w or base_display_w) / math.max(1, base_display_w), 0.5, 3.0)
+    self.zoom_scale = common.clamp((p.target_w or base_display_w) / math.max(1, base_display_w), 0.5, 3.0)
   end
   self.zoom_mode = "fixed"
   self.zoom_scale = common.clamp(common.round((self.zoom_scale + 0.15) * 100) / 100, 0.5, 3.0)
@@ -582,7 +683,7 @@ function DocLensView:zoom_out()
   if self.zoom_mode == "fit" and self.exact_pages[1] then
     local p = self.exact_pages[1]
     local base_display_w = math.min(p.orig_w, common.round(794 * SCALE))
-    self.zoom_scale = common.clamp((p.scaled_w or base_display_w) / math.max(1, base_display_w), 0.5, 3.0)
+    self.zoom_scale = common.clamp((p.target_w or base_display_w) / math.max(1, base_display_w), 0.5, 3.0)
   end
   self.zoom_mode = "fixed"
   self.zoom_scale = common.clamp(common.round((self.zoom_scale - 0.15) * 100) / 100, 0.5, 3.0)
@@ -610,10 +711,24 @@ function DocLensView:scroll_to_page(page_idx)
 end
 
 function DocLensView:next_page()
+  if self.mode == "reading" and self.md_view then
+    self:sync_md_geometry()
+    self.md_view.scroll.to.y = self.md_view.scroll.to.y + math.max(80, self.md_view.size.y * 0.85)
+    self.md_view:clamp_scroll_position()
+    core.redraw = true
+    return
+  end
   self:scroll_to_page((self.current_page or 1) + 1)
 end
 
 function DocLensView:prev_page()
+  if self.mode == "reading" and self.md_view then
+    self:sync_md_geometry()
+    self.md_view.scroll.to.y = self.md_view.scroll.to.y - math.max(80, self.md_view.size.y * 0.85)
+    self.md_view:clamp_scroll_position()
+    core.redraw = true
+    return
+  end
   self:scroll_to_page((self.current_page or 1) - 1)
 end
 
@@ -639,14 +754,28 @@ end
 function DocLensView:update()
   DocLensView.super.update(self)
 
-  -- Auto-reload if the file changes externally (e.g. edited by Word or MCP)
+  -- Smooth asymptotic progress animation while Office/WinRT runs
+  if self.loading or self.bg_rendering then
+    local target = self.progress_pct or 0
+    if self.progress_stage == "starting" or self.progress_stage == "exporting_pdf" then
+      local elapsed = math.max(0, system.get_time() - (self.progress_start_time or system.get_time()))
+      local creep = 22 + 24 * (1 - math.exp(-elapsed / 3.5))
+      target = math.max(target, creep)
+    end
+    local prev = self.display_progress or 0
+    local next_val = prev + (target - prev) * 0.25
+    if math.abs(target - next_val) < 0.2 then next_val = target end
+    self.display_progress = common.clamp(next_val, 0, 100)
+    core.redraw = true
+  end
+
   local cfg = self:get_config()
   if cfg.auto_reload and self.path then
     local now = system.get_time()
     if now - (self.last_watch_check or 0) >= 1.5 then
       self.last_watch_check = now
       local cur_sig = file_signature(self.path)
-      if cur_sig and self.signature and cur_sig ~= self.signature and not self.loading then
+      if cur_sig and self.signature and cur_sig ~= self.signature and not self.loading and not self.bg_rendering then
         self.signature = cur_sig
         self:reload(true)
       end
@@ -727,7 +856,6 @@ function DocLensView:build_toolbar_buttons()
     end)
   end
 
-  -- Right-aligned Refresh & Open External buttons
   local reload_lbl = tr("Refresh")
   local rw = font:get_width(reload_lbl) + pad_x * 2
   local rx = self.position.x + self.size.x - style.padding.x - rw
@@ -776,10 +904,16 @@ function DocLensView:draw_toolbar()
     common.draw_text(style.font, text_color, b.label, "center", b.x, b.y, b.w, b.h)
   end
 
-  -- Status badge on exact layout mode
-  if self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
+  local info_text
+  if self.bg_rendering and self.exact_ready then
+    local tot = (self.progress_total or 0) > 0 and self.progress_total or #self.exact_pages
+    info_text = string.format("%d / %d  (%s %d%%)", self.current_page or 1, tot, tr("Rendering page"), common.round(self.display_progress or 50))
+  elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     local zoom_pct = (self.zoom_mode == "fit") and tr("Fit") or string.format("%d%%", common.round(self.zoom_scale * 100))
-    local info_text = string.format("%d / %d  (%s)", self.current_page or 1, #self.exact_pages, zoom_pct)
+    info_text = string.format("%d / %d  (%s)", self.current_page or 1, #self.exact_pages, zoom_pct)
+  end
+
+  if info_text then
     local iw = style.font:get_width(info_text)
     local ix = (self.toolbar_right_used or px) + common.round(8 * SCALE)
     local max_right = self.position.x + self.size.x - common.round(120 * SCALE)
@@ -787,17 +921,64 @@ function DocLensView:draw_toolbar()
       common.draw_text(style.font, style.dim, info_text, "left", ix, py, iw + 10, th)
     end
   end
+
+  -- Thin real-time streaming bar under toolbar while remaining pages continue loading
+  if self.bg_rendering and self.exact_ready then
+    local bar_h = math.max(2, common.round(3 * SCALE))
+    local fill_w = math.floor(pw * common.clamp((self.display_progress or 0) / 100, 0, 1))
+    renderer.draw_rect(px, py + th - bar_h, pw, bar_h, style.line_highlight)
+    if fill_w > 0 then
+      renderer.draw_rect(px, py + th - bar_h, fill_w, bar_h, style.accent)
+    end
+  end
 end
 
-function DocLensView:draw_centered_message(title, detail, is_error)
+function DocLensView:draw_progress_card()
+  local bx, by, bw, bh = self:get_content_bounds()
+  local card_w = math.min(common.round(520 * SCALE), math.max(240, bw - style.padding.x * 4))
+  local card_h = common.round(166 * SCALE)
+  local cx = bx + math.floor((bw - card_w) / 2)
+  local cy = by + math.floor((bh - card_h) / 2)
+  draw_rounded_pill(cx, cy, card_w, card_h, common.round(10 * SCALE), style.background2, style.divider)
+
+  local pad = common.round(24 * SCALE)
+  local inner_w = card_w - pad * 2
+  local pct = common.clamp(common.round(self.display_progress or 0), 0, 100)
+  local elapsed = math.max(0, system.get_time() - (self.progress_start_time or system.get_time()))
+  local fname = self.path and (self.path:match("([^/\\]+)$") or "") or ""
+
+  local title = self.loading_message or tr("Loading...")
+  common.draw_text(style.font, style.text, title, "left", cx + pad, cy + pad, inner_w - common.round(56 * SCALE), style.font:get_height())
+  common.draw_text(style.font, style.accent, string.format("%d%%", pct), "right", cx + pad, cy + pad, inner_w, style.font:get_height())
+
+  local sub = string.format("%s  ·  %.1fs", fname, elapsed)
+  common.draw_text(style.font, style.dim, sub, "left", cx + pad, cy + pad + common.round(26 * SCALE), inner_w, style.font:get_height())
+
+  -- Progress track & animated fill
+  local bar_y = cy + pad + common.round(58 * SCALE)
+  local bar_h = common.round(10 * SCALE)
+  local bar_r = common.round(5 * SCALE)
+  draw_rounded_pill(cx + pad, bar_y, inner_w, bar_h, bar_r, style.background, style.divider)
+  local fill_w = math.floor(inner_w * pct / 100)
+  if fill_w > 4 then
+    draw_rounded_pill(cx + pad, bar_y, fill_w, bar_h, bar_r, style.accent, nil)
+  end
+
+  if not self.is_pdf then
+    local tip = tr("Tip: Switch to Reading Mode anytime for instant text viewing.")
+    common.draw_text(style.font, style.dim, tip, "left", cx + pad, bar_y + common.round(26 * SCALE), inner_w, style.font:get_height())
+  end
+end
+
+function DocLensView:draw_error_card(title, detail)
   local bx, by, bw, bh = self:get_content_bounds()
   local card_w = math.min(common.round(540 * SCALE), math.max(220, bw - style.padding.x * 4))
   local card_h = common.round(128 * SCALE)
   local cx = bx + math.floor((bw - card_w) / 2)
   local cy = by + math.floor((bh - card_h) / 2)
-  draw_rounded_pill(cx, cy, card_w, card_h, common.round(10 * SCALE), style.background2, is_error and style.error or style.divider)
+  draw_rounded_pill(cx, cy, card_w, card_h, common.round(10 * SCALE), style.background2, style.error)
   local ty = cy + common.round(24 * SCALE)
-  common.draw_text(style.font, is_error and style.error or style.accent, title, "center", cx + 16, ty, card_w - 32, style.font:get_height())
+  common.draw_text(style.font, style.error, title, "center", cx + 16, ty, card_w - 32, style.font:get_height())
   if detail and detail ~= "" then
     common.draw_text(style.font, style.text, detail, "center", cx + 16, ty + common.round(34 * SCALE), card_w - 32, style.font:get_height() * 2)
   end
@@ -807,26 +988,26 @@ function DocLensView:draw_exact_pages()
   local bx, by, bw, bh = self:get_content_bounds()
   core.push_clip_rect(bx, by, bw, bh)
   local ox, oy = self:get_content_offset()
-  local content_top = by + self.scroll.y
-  local content_bot = content_top + bh
   local page_start_y_base = oy + self:toolbar_height()
 
   for _, p in ipairs(self.exact_pages) do
+    local tw = p.target_w or p.orig_w
+    local th = p.target_h or p.orig_h
     local p_top = p.y_offset
-    local p_bot = p_top + p.scaled_h
-    if p_bot >= self.scroll.y - 60 and p_top <= self.scroll.y + bh + 60 then
+    local p_bot = p_top + th
+    if p_bot >= self.scroll.y - 120 and p_top <= self.scroll.y + bh + 120 then
+      local scaled = self:ensure_page_scaled(p)
       local draw_x
-      if p.scaled_w + style.padding.x * 2 <= bw then
-        draw_x = bx + math.floor((bw - p.scaled_w) / 2)
+      if tw + style.padding.x * 2 <= bw then
+        draw_x = bx + math.floor((bw - tw) / 2)
       else
         draw_x = ox + math.floor(style.padding.x * 1.5)
       end
       local draw_y = page_start_y_base + p.y_offset
-      -- Subtle drop shadow / page border
-      renderer.draw_rect(draw_x - 1, draw_y - 1, p.scaled_w + 2, p.scaled_h + 2, style.divider)
-      renderer.draw_rect(draw_x, draw_y, p.scaled_w, p.scaled_h, { 255, 255, 255, 255 })
-      if p.scaled_image then
-        renderer.draw_canvas(p.scaled_image, draw_x, draw_y)
+      renderer.draw_rect(draw_x - 1, draw_y - 1, tw + 2, th + 2, style.divider)
+      renderer.draw_rect(draw_x, draw_y, tw, th, { 255, 255, 255, 255 })
+      if scaled then
+        renderer.draw_canvas(scaled, draw_x, draw_y)
       end
     end
   end
@@ -839,10 +1020,10 @@ function DocLensView:draw()
   self:draw_background(style.background)
 
   local bx, by, bw, bh = self:get_content_bounds()
-  if self.loading then
-    self:draw_centered_message(self.loading_message or tr("Loading..."), self.path and (self.path:match("([^/\\]+)$") or "") or "", false)
-  elseif self.error_message then
-    self:draw_centered_message(tr("Unable to Display Document"), self.error_message, true)
+  if self.error_message then
+    self:draw_error_card(tr("Unable to Display Document"), self.error_message)
+  elseif self.loading then
+    self:draw_progress_card()
   elseif self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
     core.push_clip_rect(bx, by, bw, bh)
@@ -931,19 +1112,45 @@ function DocLensView:on_mouse_capture_lost()
 end
 
 function DocLensView:on_mouse_wheel(y, x)
+  local step = config.mouse_wheel_scroll or (70 * SCALE)
+  local dx, dy = x or 0, y or 0
+  if keymap.modkeys["shift"] and dx == 0 then
+    dx, dy = dy, 0
+  end
+
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
-    return self.md_view:on_mouse_wheel(y, x)
-  end
-  local keymap = require "core.keymap"
-  if keymap.modkeys["ctrl"] then
-    if y > 0 then
-      self:zoom_in()
-    elseif y < 0 then
-      self:zoom_out()
+    if dx ~= 0 then
+      self.md_view.scroll.to.x = self.md_view.scroll.to.x - dx * step
     end
+    if dy ~= 0 then
+      self.md_view.scroll.to.y = self.md_view.scroll.to.y - dy * step
+    end
+    self.md_view:clamp_scroll_position()
+    core.redraw = true
     return true
   end
+
+  if self.mode == "exact" then
+    if keymap.modkeys["ctrl"] then
+      if dy > 0 then
+        self:zoom_in()
+      elseif dy < 0 then
+        self:zoom_out()
+      end
+      return true
+    end
+    if dx ~= 0 then
+      self.scroll.to.x = self.scroll.to.x - dx * step
+    end
+    if dy ~= 0 then
+      self.scroll.to.y = self.scroll.to.y - dy * step
+    end
+    self:clamp_scroll_position()
+    core.redraw = true
+    return true
+  end
+
   return DocLensView.super.on_mouse_wheel(self, y, x)
 end
 

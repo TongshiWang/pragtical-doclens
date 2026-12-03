@@ -20,9 +20,11 @@ local function path_hash(str)
 end
 
 function backend.cache_dir_for(path)
-  local base = common.basename(path):gsub('[%c<>:"/\\|?* ]', "_")
+  local norm = common.normalize_path(path)
+  local leaf = norm:match("([^/\\]+)$") or norm
+  local base = leaf:gsub('[%c<>:"/\\|?* ]', "_")
   if #base > 32 then base = base:sub(1, 32) end
-  return CACHE_ROOT .. PATHSEP .. base .. "-" .. path_hash(path)
+  return CACHE_ROOT .. PATHSEP .. base .. "-" .. path_hash(norm)
 end
 
 local function file_signature(path)
@@ -71,7 +73,7 @@ function backend.clear_cache()
 end
 
 local function scale_tag(scale)
-  return string.format("%.2f", tonumber(scale) or 2.0):gsub("%.", "_")
+  return string.format("%.2f", tonumber(scale) or 1.5):gsub("%.", "_")
 end
 
 local function check_pages_exist(pages)
@@ -85,7 +87,8 @@ local function check_pages_exist(pages)
   return true
 end
 
-local function run_win_helper(job, timeout_ms)
+local function run_win_helper(job, opts)
+  opts = opts or {}
   local job_dir = common.dirname(job.result_file) or CACHE_ROOT
   common.mkdirp(job_dir)
   local job_file = job_dir .. PATHSEP .. "job.json"
@@ -107,18 +110,39 @@ local function run_win_helper(job, timeout_ms)
   if not proc then
     return nil, err or "failed to spawn powershell.exe"
   end
+  if proc.stdin then pcall(proc.stdin.close, proc.stdin) end
 
-  local rc = proc:wait(timeout_ms or 120000)
-  local res = read_json(job.result_file)
-  if not res then
-    local stdout = proc.stdout and proc.stdout:read("all") or ""
-    local stderr = proc.stderr and proc.stderr:read("all") or ""
-    local ok_j, j = pcall(json.decode, stdout)
-    if ok_j and type(j) == "table" then
-      res = j
-    else
-      return nil, string.format("helper failed (exit=%s): %s %s", tostring(rc), stderr, stdout)
+  local timeout_sec = (opts.timeout_ms or 120000) / 1000
+  local final_res = nil
+  if proc.stdout then
+    while true do
+      local ok_r, line = pcall(proc.stdout.read, proc.stdout, "line", { timeout = timeout_sec, scan = 0.02 })
+      if not ok_r then
+        return nil, "helper read timeout or error: " .. tostring(line)
+      end
+      if not line then break end
+      line = line:gsub("[\r\n]+$", "")
+      if line ~= "" then
+        local ok_j, msg = pcall(json.decode, line)
+        if ok_j and type(msg) == "table" then
+          if msg.event == "done" or msg.ok ~= nil then
+            final_res = msg
+          elseif msg.event == "page" then
+            if opts.on_page then pcall(opts.on_page, msg) end
+            if opts.on_progress then pcall(opts.on_progress, msg) end
+          elseif msg.event == "stage" then
+            if opts.on_progress then pcall(opts.on_progress, msg) end
+          end
+        end
+      end
     end
+  end
+
+  local rc = proc:wait(15000)
+  local res = final_res or read_json(job.result_file)
+  if not res then
+    local stderr = proc.stderr and proc.stderr:read("all") or ""
+    return nil, string.format("helper failed (exit=%s): %s", tostring(rc), stderr)
   end
   if not res.ok then
     return res, res.error or "conversion failed"
@@ -139,10 +163,15 @@ local function find_unix_converter(pref)
   return nil
 end
 
-local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref)
+local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, opts)
+  opts = opts or {}
   common.mkdirp(pages_dir)
   local pdf_path = is_pdf and path or out_pdf
   local used_backend = "pdf_native"
+
+  if opts.on_progress then
+    pcall(opts.on_progress, { event = "stage", stage = is_pdf and "pdf_ready" or "exporting_pdf", percent = is_pdf and 30 or 20 })
+  end
 
   if not is_pdf then
     local soffice = find_unix_converter(pref or "auto")
@@ -164,9 +193,12 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref)
       os.rename(produced, out_pdf)
     end
     used_backend = "libreoffice"
+    if opts.on_progress then
+      pcall(opts.on_progress, { event = "stage", stage = "pdf_ready", percent = 55 })
+    end
   end
 
-  local dpi = tostring(math.floor(96 * (tonumber(scale) or 2.0)))
+  local dpi = tostring(math.floor(96 * (tonumber(scale) or 1.5)))
   local p_ppm = process.start({
     "pdftoppm", "-png", "-r", dpi, pdf_path, pages_dir .. PATHSEP .. "page"
   })
@@ -199,7 +231,7 @@ end
 
 ---Convert & render a document asynchronously inside a coroutine, using disk cache when unchanged.
 ---@param path string
----@param opts? { scale?: number, backend?: string, force?: boolean }
+---@param opts? { scale?: number, backend?: string, force?: boolean, on_progress?: fun(ev:table), on_page?: fun(ev:table) }
 ---@param callback fun(result?: table, err?: string)
 function backend.prepare_exact(path, opts, callback)
   opts = opts or {}
@@ -209,7 +241,7 @@ function backend.prepare_exact(path, opts, callback)
     return
   end
 
-  local scale = tonumber(opts.scale) or 2.0
+  local scale = tonumber(opts.scale) or 1.5
   local pref = opts.backend or "auto"
   local ext = (path:match("%.([^.]+)$") or ""):lower()
   local is_pdf = (ext == "pdf")
@@ -225,6 +257,7 @@ function backend.prepare_exact(path, opts, callback)
     local cached = read_json(meta_file)
     if cached and cached.signature == sig and check_pages_exist(cached.pages) then
       cached.cache_hit = true
+      if opts.on_progress then pcall(opts.on_progress, { event = "stage", stage = "cache_hit", percent = 100 }) end
       callback(cached)
       return
     end
@@ -249,9 +282,9 @@ function backend.prepare_exact(path, opts, callback)
         scale = scale,
         backend = pref,
         result_file = doc_cache .. PATHSEP .. "result.json",
-      })
+      }, opts)
     else
-      res, err = run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref)
+      res, err = run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, opts)
     end
 
     if res and res.ok then
@@ -301,7 +334,7 @@ function backend.convert_doc_to_docx(path, opts, callback)
         out_docx = out_docx,
         backend = opts.backend or "auto",
         result_file = doc_cache .. PATHSEP .. "doc_result.json",
-      })
+      }, opts)
       if res and res.ok then
         write_json(meta_file, { signature = sig, docx_path = out_docx })
         callback(out_docx)

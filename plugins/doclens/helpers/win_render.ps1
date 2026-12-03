@@ -6,7 +6,7 @@ param(
   [string]$OutPdf,
   [string]$OutDocx,
   [string]$PagesDir,
-  [double]$Scale = 2.0,
+  [double]$Scale = 1.5,
   [string]$Backend = 'auto'
 )
 
@@ -26,23 +26,31 @@ if ($JobFile) {
   if ($job.result_file) { $ResultFile = [string]$job.result_file }
 }
 
+function Emit-Event {
+  param($Obj)
+  $line = $Obj | ConvertTo-Json -Depth 5 -Compress
+  [Console]::Out.WriteLine($line)
+  [Console]::Out.Flush()
+}
+
 function Emit-Result {
   param($Obj)
-  $json = $Obj | ConvertTo-Json -Depth 5
+  $jsonPretty = $Obj | ConvertTo-Json -Depth 5
   if ($ResultFile) {
     $rDir = Split-Path -Parent $ResultFile
     if ($rDir -and -not (Test-Path -LiteralPath $rDir)) {
-      New-Item -ItemType Directory -Path $rDir -Force | Out-Null
+      $null = New-Item -ItemType Directory -Path $rDir -Force
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($ResultFile, $json, $utf8NoBom)
+    [System.IO.File]::WriteAllText($ResultFile, $jsonPretty, $utf8NoBom)
   }
-  [Console]::Out.WriteLine($json)
+  Emit-Event $Obj
 }
 
 function Fail-Result {
   param([string]$Code, [string]$Message)
   Emit-Result ([PSCustomObject]@{
+    event = 'done'
     ok = $false
     code = $Code
     error = $Message
@@ -82,12 +90,14 @@ function Find-LibreOffice {
   return $null
 }
 
+$script:ExportModeTag = 'unknown'
+
 function Invoke-OfficeComExport {
   param(
     [string]$ProgId,
     [string]$SrcPath,
     [string]$DestPath,
-    [int]$Kind # 1 = PDF (ExportAsFixedFormat 17), 2 = DOCX (SaveAs2 16)
+    [int]$Kind # 1 = PDF, 2 = DOCX
   )
   $procName = if ($ProgId -like '*KWPS*' -or $ProgId -like '*Kwps*') { 'wps' } else { 'WINWORD' }
   $beforePids = @((Get-Process -Name $procName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
@@ -105,18 +115,30 @@ function Invoke-OfficeComExport {
 
     $app.Visible = $false
     $app.DisplayAlerts = 0
+    try { $app.ScreenUpdating = $false } catch {}
+    try { $app.AutomationSecurity = 3 } catch {}
+
+    Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; percent = 22 })
 
     $docs = $app.Documents
     $doc = $docs.Open($SrcPath, $false, $true, $false)
     if ($Kind -eq 1) {
+      # On-screen optimization + disable structure tags/doc properties/bitmap fonts for faster PDF export
       try {
-        $doc.ExportAsFixedFormat($DestPath, 17, $false, 0)
+        $doc.ExportAsFixedFormat($DestPath, 17, $false, 1, 0, 1, 1, 0, $false, $false, 0, $false, $false, $false)
+        $script:ExportModeTag = 'fast_onscreen'
       } catch {
-        # Fallback for older Word/WPS versions
-        $doc.SaveAs2($DestPath, 17)
+        try {
+          $doc.ExportAsFixedFormat($DestPath, 17, $false, 1)
+          $script:ExportModeTag = 'short_export'
+        } catch {
+          $doc.SaveAs2($DestPath, 17)
+          $script:ExportModeTag = 'save_as2'
+        }
       }
     } else {
       $doc.SaveAs2($DestPath, 16)
+      $script:ExportModeTag = 'doc_to_docx'
     }
   }
   finally {
@@ -142,7 +164,6 @@ function Invoke-OfficeComExport {
     [GC]::WaitForPendingFinalizers()
   }
 
-  # Wait cleanly for our spawned process (never kill pre-existing user Word/WPS)
   $deadline = [DateTime]::UtcNow.AddSeconds(4)
   while ($spawnedPids.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
     $alive = @((Get-Process -Id $spawnedPids -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id))
@@ -155,7 +176,7 @@ function Convert-Document {
   param(
     [string]$SrcPath,
     [string]$DestPath,
-    [int]$Kind, # 1 = PDF, 2 = DOCX
+    [int]$Kind,
     [string]$PrefBackend
   )
 
@@ -200,16 +221,18 @@ function Convert-Document {
       $soffice = Find-LibreOffice
       if ($soffice) {
         try {
+          Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; percent = 22 })
           $fmt = if ($Kind -eq 1) { 'pdf' } else { 'docx' }
           $outDir = Split-Path -Parent $DestPath
           $tmpOutDir = Join-Path $outDir ('lo_' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-          New-Item -ItemType Directory -Path $tmpOutDir -Force | Out-Null
+          $null = New-Item -ItemType Directory -Path $tmpOutDir -Force
           try {
             $p = Start-Process -FilePath $soffice -ArgumentList @('--headless', '--norestore', '--convert-to', $fmt, '--outdir', $tmpOutDir, $SrcPath) -NoNewWindow -PassThru -Wait
             if ($p.ExitCode -eq 0) {
               $produced = Get-ChildItem -LiteralPath $tmpOutDir -Filter "*.$fmt" | Select-Object -First 1
               if ($produced) {
                 Move-Item -LiteralPath $produced.FullName -Destination $DestPath -Force
+                $script:ExportModeTag = 'libreoffice'
                 return 'libreoffice'
               }
             }
@@ -240,14 +263,16 @@ try {
     Fail-Result -Code 'encrypted' -Message 'This .docx file is encrypted / password-protected (OLE container) and cannot be opened without a password.'
   }
 
+  Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'starting'; percent = 10 })
+
   if ($Action -eq 'doc_to_docx') {
     if (-not $OutDocx) { Fail-Result -Code 'bad_args' -Message 'Missing OutDocx' }
-    $dDir = Split-Path -Parent $OutDocx
-    New-Item -ItemType Directory -Path $dDir -Force | Out-Null
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $OutDocx) -Force
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $used = Convert-Document -SrcPath $resolvedInput -DestPath $OutDocx -Kind 2 -PrefBackend $Backend
     $sw.Stop()
     Emit-Result ([PSCustomObject]@{
+      event = 'done'
       ok = $true
       backend = $used
       docx_path = $OutDocx
@@ -262,7 +287,7 @@ try {
 
   if ($Action -eq 'export_and_render') {
     if (-not $OutPdf) { Fail-Result -Code 'bad_args' -Message 'Missing OutPdf' }
-    New-Item -ItemType Directory -Path (Split-Path -Parent $OutPdf) -Force | Out-Null
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $OutPdf) -Force
     $swW = [System.Diagnostics.Stopwatch]::StartNew()
     $usedBackend = Convert-Document -SrcPath $resolvedInput -DestPath $OutPdf -Kind 1 -PrefBackend $Backend
     $swW.Stop()
@@ -277,9 +302,8 @@ try {
   }
 
   if (-not $PagesDir) { Fail-Result -Code 'bad_args' -Message 'Missing PagesDir' }
-  New-Item -ItemType Directory -Path $PagesDir -Force | Out-Null
+  $null = New-Item -ItemType Directory -Path $PagesDir -Force
 
-  # WinRT PDF rendering (Windows 10/11 built-in)
   Add-Type -AssemblyName System.Runtime.WindowsRuntime
   $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
@@ -312,8 +336,20 @@ try {
   $pdfDoc = Await-WinRT ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sfPdf)) ([Windows.Data.Pdf.PdfDocument])
   $pagesFolder = Await-WinRT ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync((Resolve-Path -LiteralPath $PagesDir).Path)) ([Windows.Storage.StorageFolder])
 
+  $totalPages = [int]$pdfDoc.PageCount
+  $basePct = if ($Action -eq 'render_pdf_only') { 15 } else { 50 }
+  Emit-Event ([PSCustomObject]@{
+    event = 'stage'
+    stage = 'pdf_ready'
+    percent = $basePct
+    page_count = $totalPages
+    backend = $usedBackend
+    export_mode = $script:ExportModeTag
+    pdf_path = $pdfToRender
+  })
+
   $pages = @()
-  for ($i = 0; $i -lt $pdfDoc.PageCount; $i++) {
+  for ($i = 0; $i -lt $totalPages; $i++) {
     $page = $pdfDoc.GetPage([uint32]$i)
     $outW = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Width * $Scale)))
     $outH = [uint32]([Math]::Max(1, [Math]::Round($page.Size.Height * $Scale)))
@@ -335,20 +371,35 @@ try {
       $page.Dispose()
     }
 
-    $pages += [PSCustomObject]@{
+    $pageObj = [PSCustomObject]@{
       page = $i + 1
       path = $pngPath
       width = [int]$outW
       height = [int]$outH
     }
+    $pages += $pageObj
+
+    $pct = $basePct + [int][Math]::Round((100.0 - $basePct) * ($i + 1) / [Math]::Max(1, $totalPages))
+    Emit-Event ([PSCustomObject]@{
+      event = 'page'
+      stage = 'rendering_pages'
+      page = ($i + 1)
+      page_count = $totalPages
+      path = $pngPath
+      width = [int]$outW
+      height = [int]$outH
+      percent = $pct
+    })
   }
   $swR.Stop()
 
   Emit-Result ([PSCustomObject]@{
+    event = 'done'
     ok = $true
     backend = $usedBackend
+    export_mode = $script:ExportModeTag
     pdf_path = $pdfToRender
-    page_count = [int]$pdfDoc.PageCount
+    page_count = $totalPages
     pages = $pages
     word_ms = $wordMs
     render_ms = [Math]::Round($swR.Elapsed.TotalMilliseconds, 1)
