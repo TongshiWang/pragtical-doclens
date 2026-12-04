@@ -156,6 +156,7 @@ host_compat.install({
   is_enabled = function() return cfg.enabled == true end,
   is_supported = function(filename) return DocLensView.is_supported(filename, cfg.handle_pdf, cfg.handle_presentations) end,
   open_document = open_document,
+  from_state = DocLensView.from_state,
   consume_cli_os_flag = consume_cli_os_flag,
   to_abs_normalized = to_abs_normalized,
 })

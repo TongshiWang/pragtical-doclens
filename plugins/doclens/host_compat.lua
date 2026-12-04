@@ -1,6 +1,7 @@
 -- mod-version:3
 local core = require "core"
 local RootView = require "core.rootview"
+local DocView = require "core.docview"
 
 local compat = {}
 compat._installed = false
@@ -9,8 +10,20 @@ local bypass_doclens_open = false
 local orig_core_open_file = nil
 local orig_core_open_doc = nil
 local orig_rootview_open_doc = nil
+local orig_docview_from_state = nil
 local orig_core_exit = nil
 local shutdown_hooks = {}
+
+local function is_workspace_caller(src)
+  if type(src) ~= "string" or src:sub(1, 1) ~= "@" then
+    return false
+  end
+  local norm = src:sub(2):gsub("\\", "/"):lower()
+  return norm:match("/plugins/workspace%.lua$") ~= nil
+    or norm:match("/plugins/workspace/init%.lua$") ~= nil
+    or norm == "plugins/workspace.lua"
+    or norm == "plugins/workspace/init.lua"
+end
 
 ---Normalize a debug.getinfo().source path and verify whether a core.open_doc()
 ---caller is an allowed host integration point rather than an unrelated plugin.
@@ -125,6 +138,29 @@ function compat.install(opts)
       return orig_rootview_open_doc(self, orig_core_open_doc(doc.abs_filename))
     end
     return orig_rootview_open_doc(self, doc)
+  end
+
+  if type(opts.from_state) == "function" then
+    orig_docview_from_state = DocView.from_state
+    function DocView.from_state(state)
+      if not bypass_doclens_open and opts.is_enabled()
+         and type(state) == "table" and type(state.filename) == "string" and state.filename ~= ""
+         and not state.text and opts.is_supported(state.filename)
+      then
+        local info = debug.getinfo(2, "S")
+        if is_workspace_caller(info and info.source) then
+          local abs = opts.to_abs_normalized and opts.to_abs_normalized(state.filename) or state.filename
+          local fi = system.get_file_info(abs)
+          if fi and fi.type == "file" then
+            local ok, view = pcall(opts.from_state, { path = abs, mode = "reading" })
+            if ok and view then
+              return view
+            end
+          end
+        end
+      end
+      return orig_docview_from_state(state)
+    end
   end
 
   orig_core_exit = core.exit

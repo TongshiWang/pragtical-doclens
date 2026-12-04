@@ -211,7 +211,7 @@ function DocLensView:new(path, opts)
   self.show_revisions = opts.show_revisions == true
   self.on_mode_changed = opts.on_mode_changed
 
-  self.signature = file_signature(self.path)
+  self.signature = nil
   self.stat_signature = exact_backend.quick_stat_sig(self.path)
   self.last_watch_check = system.get_time()
 
@@ -251,9 +251,12 @@ function DocLensView:new(path, opts)
   self.exact_content_w = 0
   self.exact_content_h = 0
   self.current_page = 1
+  self._restored_scroll_y = tonumber(opts.scroll_y) or nil
   self.pending_scroll_ratio = nil
   self.pending_scroll_sync = nil
-  if self.mode == "exact" and opts.scroll_y then
+  if self.mode == "reading" and self._restored_scroll_y and self._restored_scroll_y > 0 then
+    self.pending_scroll_sync = { from = "reading", reading_y = self._restored_scroll_y, ratio = 0 }
+  elseif self.mode == "exact" and opts.scroll_y then
     self.scroll.y, self.scroll.to.y = opts.scroll_y, opts.scroll_y
   end
   -- Active task handles & canvas memory tracking
@@ -288,7 +291,12 @@ function DocLensView:new(path, opts)
   register_active_view(self)
   exact_backend.retain_cache_dir(self.path)
 
-  self:load_current_mode(false)
+  if opts.defer_load then
+    self.deferred_load = true
+  else
+    self.deferred_load = false
+    self:load_current_mode(false)
+  end
 end
 
 function DocLensView:cancel_active_tasks()
@@ -382,7 +390,9 @@ end
 
 function DocLensView:get_state()
   if not self.path then return nil end
-  local scroll_y = self.mode == "reading" and (self.md_view and self.md_view.scroll.to.y or 0) or self.scroll.to.y
+  local scroll_y = self.mode == "reading"
+    and (self.md_view and self.md_view.scroll.to.y or self._restored_scroll_y or 0)
+    or (self.scroll and self.scroll.to.y or self._restored_scroll_y or 0)
   return {
     path = self.path,
     mode = self.mode,
@@ -403,6 +413,7 @@ function DocLensView.from_state(state)
     zoom_mode = state.zoom_mode or "fit",
     zoom_scale = tonumber(state.zoom_scale) or 1.0,
     scroll_y = state.scroll_y,
+    defer_load = true,
   })
 end
 
@@ -1670,6 +1681,12 @@ local function is_office_lock_file(path)
   return docx_parser.detect_format(path) == "unknown"
 end
 
+function DocLensView:ensure_loaded()
+  if not self.deferred_load then return end
+  self.deferred_load = false
+  self:load_current_mode(false)
+end
+
 function DocLensView:load_current_mode(force)
   if is_office_lock_file(self.path) then
     self:cancel_active_tasks()
@@ -1697,7 +1714,10 @@ end
 function DocLensView:set_mode(target_mode)
   if self.is_pdf then return end
   if target_mode ~= "reading" and target_mode ~= "exact" then return end
-  if self.mode == target_mode then return end
+  if self.mode == target_mode then
+    if self.deferred_load then self:ensure_loaded() end
+    return
+  end
 
   self.pending_scroll_sync = self:capture_scroll_sync()
   self.pending_scroll_ratio = self.pending_scroll_sync.ratio
@@ -1721,6 +1741,7 @@ function DocLensView:set_mode(target_mode)
     self:apply_scroll_sync(self.pending_scroll_sync)
     self:schedule_viewport_render(true)
   else
+    self.deferred_load = false
     self:load_current_mode(false)
   end
   core.redraw = true
@@ -1782,6 +1803,7 @@ function DocLensView:reload(force)
   self.exact_ready = false
   self.exact_pages = {}
   self.exact_pages_map = {}
+  self.deferred_load = false
   self:load_current_mode(force ~= false)
 end
 
@@ -2129,6 +2151,9 @@ end
 
 function DocLensView:update()
   DocLensView.super.update(self)
+  if self.deferred_load then
+    self:ensure_loaded()
+  end
 
   local is_active = (core.active_view == self)
   local just_activated = is_active and not self._was_active_view
@@ -2151,7 +2176,7 @@ function DocLensView:update()
   end
 
   local cfg = self:get_config()
-  if cfg.auto_reload and self.path then
+  if cfg.auto_reload and self.path and not self.deferred_load then
     local now = system.get_time()
     if now - (self.last_watch_check or 0) >= 1.5 then
       self.last_watch_check = now
@@ -2487,6 +2512,9 @@ function DocLensView:draw_exact_pages()
 end
 
 function DocLensView:draw()
+  if self.deferred_load then
+    self:ensure_loaded()
+  end
   self:draw_background(style.background)
   self.error_buttons = {}
 
