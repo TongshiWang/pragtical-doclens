@@ -1,5 +1,6 @@
 -- mod-version:3
 local core = require "core"
+local common = require "core.common"
 local RootView = require "core.rootview"
 local DocView = require "core.docview"
 
@@ -14,15 +15,30 @@ local orig_docview_from_state = nil
 local orig_core_exit = nil
 local shutdown_hooks = {}
 
-local function is_workspace_caller(src)
-  if type(src) ~= "string" or src:sub(1, 1) ~= "@" then
-    return false
+local function source_key(path)
+  local norm = common.normalize_path(path)
+  if PLATFORM == "Windows" then
+    local ok, lower = pcall(string.ulower, norm)
+    return ok and lower or norm:lower()
   end
-  local norm = src:sub(2):gsub("\\", "/"):lower()
-  return norm:match("/plugins/workspace%.lua$") ~= nil
-    or norm:match("/plugins/workspace/init%.lua$") ~= nil
-    or norm == "plugins/workspace.lua"
-    or norm == "plugins/workspace/init.lua"
+  return norm
+end
+
+-- Only inspect restore frames from paths the host actually searches for workspace.
+local function is_workspace_caller(src)
+  if type(src) ~= "string" or src:sub(1, 1) ~= "@" then return false end
+  local path = source_key(src:sub(2))
+  for _, root in ipairs({ DATADIR, USERDIR }) do
+    if path == source_key(root .. "/plugins/workspace.lua")
+       or path == source_key(root .. "/plugins/workspace/init.lua") then
+      return true
+    end
+  end
+  return false
+end
+
+local function has_inline_text(record)
+  return record.text ~= nil and record.text ~= false
 end
 
 ---Normalize a debug.getinfo().source path and verify whether a core.open_doc()
@@ -73,7 +89,7 @@ function compat.open_raw_file(path)
 end
 
 ---Install guarded host hooks cleanly (idempotent).
----@param opts { is_enabled: fun():boolean, is_supported: fun(path:string):boolean, open_document: fun(path:string, opts:table):any, consume_cli_os_flag?: fun(path:string):boolean, to_abs_normalized?: fun(path:string):string }
+---@param opts { is_enabled: fun():boolean, is_supported: fun(path:string):boolean, open_document: fun(path:string, opts:table):any, from_state?: fun(state:table):any, consume_cli_os_flag?: fun(path:string):boolean, to_abs_normalized?: fun(path:string):string }
 function compat.install(opts)
   if compat._installed then
     return compat
@@ -145,16 +161,30 @@ function compat.install(opts)
     function DocView.from_state(state)
       if not bypass_doclens_open and opts.is_enabled()
          and type(state) == "table" and type(state.filename) == "string" and state.filename ~= ""
-         and not state.text and opts.is_supported(state.filename)
+         and not has_inline_text(state) and state.unsaved == nil and not state.dirty
+         and opts.is_supported(state.filename)
       then
         local info = debug.getinfo(2, "S")
-        if is_workspace_caller(info and info.source) then
-          local abs = opts.to_abs_normalized and opts.to_abs_normalized(state.filename) or state.filename
-          local fi = system.get_file_info(abs)
-          if fi and fi.type == "file" then
-            local ok, view = pcall(opts.from_state, { path = abs, mode = "reading" })
-            if ok and view then
-              return view
+        if debug.getlocal and is_workspace_caller(info and info.source) then
+          -- Workspace passes only t.state here and reapplies t.unsaved *after* this
+          -- call, conditional on view.doc. Fail closed on unknown host layouts,
+          -- stripped debug info, or any record carrying unsaved content.
+          local record
+          for i = 1, math.huge do
+            local name, value = debug.getlocal(2, i)
+            if not name then break end
+            if name == "t" and type(value) == "table" and value.state == state
+               and value.module == "core.docview" then
+              record = value
+              break
+            end
+          end
+          if record and record.unsaved == nil and not has_inline_text(record) and not record.dirty then
+            local abs = opts.to_abs_normalized and opts.to_abs_normalized(state.filename) or state.filename
+            local fi = system.get_file_info(abs)
+            if fi and fi.type == "file" then
+              local ok, view = pcall(opts.from_state, { path = abs, mode = "reading" })
+              if ok and view then return view end
             end
           end
         end

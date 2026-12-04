@@ -251,14 +251,12 @@ function DocLensView:new(path, opts)
   self.exact_content_w = 0
   self.exact_content_h = 0
   self.current_page = 1
-  self._restored_scroll_y = tonumber(opts.scroll_y) or nil
+  local restored_y = tonumber(opts.scroll_y)
+  -- Keep workspace restoration separate from the live scroll and from mode
+  -- synchronization. View:update clamps live scroll before content exists.
+  self._restored_scroll_y = restored_y and restored_y > 0 and restored_y < math.huge and restored_y or nil
   self.pending_scroll_ratio = nil
   self.pending_scroll_sync = nil
-  if self.mode == "reading" and self._restored_scroll_y and self._restored_scroll_y > 0 then
-    self.pending_scroll_sync = { from = "reading", reading_y = self._restored_scroll_y, ratio = 0 }
-  elseif self.mode == "exact" and opts.scroll_y then
-    self.scroll.y, self.scroll.to.y = opts.scroll_y, opts.scroll_y
-  end
   -- Active task handles & canvas memory tracking
   self.active_doc_handle = nil
   self.active_export_handle = nil
@@ -294,8 +292,7 @@ function DocLensView:new(path, opts)
   if opts.defer_load then
     self.deferred_load = true
   else
-    self.deferred_load = false
-    self:load_current_mode(false)
+    self:start_current_mode(false)
   end
 end
 
@@ -390,9 +387,8 @@ end
 
 function DocLensView:get_state()
   if not self.path then return nil end
-  local scroll_y = self.mode == "reading"
-    and (self.md_view and self.md_view.scroll.to.y or self._restored_scroll_y or 0)
-    or (self.scroll and self.scroll.to.y or self._restored_scroll_y or 0)
+  local live_view = self.mode == "reading" and self.md_view or self
+  local scroll_y = self._restored_scroll_y or live_view.scroll.to.y
   return {
     path = self.path,
     mode = self.mode,
@@ -810,6 +806,33 @@ function DocLensView:apply_scroll_sync(sync_state)
   end
 end
 
+-- Apply once, after update has established real viewport and content geometry.
+function DocLensView:apply_restored_scroll()
+  local y = self._restored_scroll_y
+  if y == nil or self.size.x <= 0 or self.size.y <= self:toolbar_height() then return false end
+  local target = self
+  if self.mode == "reading" then
+    target = self.md_view
+    if not (self.reading_ready and target and target:is_ready()) then return false end
+  elseif not self.exact_ready or self.exact_content_h <= 0 then
+    return false
+  end
+  local height = target:get_scrollable_size()
+  if height <= 0 or (target ~= self and not target:is_ready()) then return false end
+  y = common.clamp(y, 0, math.max(0, height - target.size.y))
+  target.scroll.y, target.scroll.to.y = y, y
+  self._restored_scroll_y = nil
+  self.pending_scroll_sync = nil
+  self.pending_scroll_ratio = nil
+  return true
+end
+
+function DocLensView:note_scroll_input(target, previous_y)
+  if self._restored_scroll_y and target.scroll.to.y ~= previous_y then
+    self._restored_scroll_y = nil
+  end
+end
+
 function DocLensView:sync_md_geometry()
   if not self.md_view then return end
   local th = self:toolbar_height()
@@ -845,7 +868,8 @@ function DocLensView:attach_markdown(md_text, unzip_dir)
 
   self.md_view = mv
   self:sync_md_geometry()
-  if prev_scroll_y > 0 and not self.pending_scroll_sync and not self.pending_scroll_ratio then
+  if prev_scroll_y > 0 and not self._restored_scroll_y
+     and not self.pending_scroll_sync and not self.pending_scroll_ratio then
     if mv:is_ready() then
       mv.scroll.y = prev_scroll_y
       mv.scroll.to.y = prev_scroll_y
@@ -1664,7 +1688,9 @@ function DocLensView:load_exact_mode(force)
     self.bg_rendering = true
     self._last_vp_scroll_y = self.scroll.y or 0
     self._last_vp_scroll_to_y = self.scroll.to.y or 0
-    self:dispatch_viewport_render()
+    -- The next update can apply a saved offset using the final viewport size.
+    -- Don't start rendering page 1 just to replace it immediately afterwards.
+    if not self._restored_scroll_y then self:dispatch_viewport_render() end
     core.redraw = true
   end)
 
@@ -1681,10 +1707,37 @@ local function is_office_lock_file(path)
   return docx_parser.detect_format(path) == "unknown"
 end
 
-function DocLensView:ensure_loaded()
-  if not self.deferred_load then return end
+function DocLensView:get_load_state()
+  if self.deferred_load then return "deferred" end
+  if self._starting_load or self.loading then return "loading" end
+  if self.error_message then return "failed" end
+  if (self.mode == "reading" and self.reading_ready)
+     or (self.mode == "exact" and self.exact_ready) then return "ready" end
+  return "idle"
+end
+
+function DocLensView:start_current_mode(force)
+  if self._disposed or self._starting_load then return end
   self.deferred_load = false
-  self:load_current_mode(false)
+  self.error_message = nil
+  self._starting_load = true
+  local ok, err = pcall(self.load_current_mode, self, force)
+  self._starting_load = false
+  if not ok then
+    -- Invalidate any partial load queued before the synchronous error.
+    self.load_generation = self.load_generation + 1
+    self:cancel_active_tasks()
+    self.loading = false
+    self.bg_rendering = false
+    self.progress_indeterminate = false
+    self.viewport_render_due = nil
+    self.error_message = tr("Failed to load document.") .. " " .. tostring(err)
+    core.redraw = true
+  end
+end
+
+function DocLensView:ensure_loaded()
+  if self:get_load_state() == "deferred" then self:start_current_mode(false) end
 end
 
 function DocLensView:load_current_mode(force)
@@ -1721,6 +1774,8 @@ function DocLensView:set_mode(target_mode)
 
   self.pending_scroll_sync = self:capture_scroll_sync()
   self.pending_scroll_ratio = self.pending_scroll_sync.ratio
+  -- A pixel offset belongs to its original layout, not the newly selected mode.
+  self._restored_scroll_y = nil
   self.mode = target_mode
   if self.on_mode_changed then
     pcall(self.on_mode_changed, target_mode)
@@ -1741,8 +1796,7 @@ function DocLensView:set_mode(target_mode)
     self:apply_scroll_sync(self.pending_scroll_sync)
     self:schedule_viewport_render(true)
   else
-    self.deferred_load = false
-    self:load_current_mode(false)
+    self:start_current_mode(false)
   end
   core.redraw = true
 end
@@ -1754,7 +1808,8 @@ end
 
 function DocLensView:toggle_revisions()
   if self.is_pdf or self.is_presentation then return end
-  if self.mode == "reading" and self.reading_ready and self.md_view and not self.pending_scroll_sync then
+  if self.mode == "reading" and self.reading_ready and self.md_view
+     and not self._restored_scroll_y and not self.pending_scroll_sync then
     self.pending_scroll_sync = self:capture_scroll_sync()
     self.pending_scroll_ratio = self.pending_scroll_sync.ratio
   end
@@ -1780,16 +1835,16 @@ function DocLensView:toggle_revisions()
     self.exact_pages = {}
     self.exact_pages_map = {}
     if self.mode == "exact" then
-      self:load_exact_mode(false)
+      self:start_current_mode(false)
     end
   elseif self.mode == "exact" then
-    self:load_exact_mode(false)
+    self:start_current_mode(false)
   end
   core.redraw = true
 end
 
 function DocLensView:reload(force)
-  if not self.pending_scroll_sync then
+  if not self._restored_scroll_y and not self.pending_scroll_sync then
     local has_pos = (self.mode == "reading" and self.reading_ready and self.md_view)
       or (self.mode == "exact" and self.exact_ready and #self.exact_pages > 0)
     if has_pos then
@@ -1803,8 +1858,7 @@ function DocLensView:reload(force)
   self.exact_ready = false
   self.exact_pages = {}
   self.exact_pages_map = {}
-  self.deferred_load = false
-  self:load_current_mode(force ~= false)
+  self:start_current_mode(force ~= false)
 end
 
 -- Fast geometry pass only; actual image:scaled(...) runs lazily for visible pages in draw_exact_pages()
@@ -2012,6 +2066,7 @@ function DocLensView:scroll_to_page(page_idx)
     if self.is_presentation and (p.target_h or 0) < view_h then
       target_y = math.max(0, p.y_offset - math.floor((view_h - (p.target_h or 0)) / 2))
     end
+    self._restored_scroll_y = nil
     self.scroll.to.y = target_y
     if math.abs(target_y - (self.scroll.y or 0)) > view_h * 1.5 then
       self.scroll.y = target_y
@@ -2028,8 +2083,10 @@ end
 function DocLensView:next_page()
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
-    self.md_view.scroll.to.y = self.md_view.scroll.to.y + math.max(80, self.md_view.size.y * 0.85)
+    local y = self.md_view.scroll.to.y
+    self.md_view.scroll.to.y = y + math.max(80, self.md_view.size.y * 0.85)
     self.md_view:clamp_scroll_position()
+    self:note_scroll_input(self.md_view, y)
     core.redraw = true
     return
   end
@@ -2039,8 +2096,10 @@ end
 function DocLensView:prev_page()
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
-    self.md_view.scroll.to.y = self.md_view.scroll.to.y - math.max(80, self.md_view.size.y * 0.85)
+    local y = self.md_view.scroll.to.y
+    self.md_view.scroll.to.y = y - math.max(80, self.md_view.size.y * 0.85)
     self.md_view:clamp_scroll_position()
+    self:note_scroll_input(self.md_view, y)
     core.redraw = true
     return
   end
@@ -2196,6 +2255,7 @@ function DocLensView:update()
     self:sync_md_geometry()
     self.md_view:update()
     if self.md_view:is_ready() then
+      self:apply_restored_scroll()
       if self.pending_scroll_sync then
         self:apply_scroll_sync(self.pending_scroll_sync)
       elseif self.pending_scroll_ratio then
@@ -2212,6 +2272,8 @@ function DocLensView:update()
         self:layout_exact_pages()
       end
     end
+    local restored = self:apply_restored_scroll()
+    if self._restored_scroll_y then return end -- viewport has not been laid out yet
     self:update_current_page()
     if just_activated then
       local vis = self:get_visible_page_indices()
@@ -2222,13 +2284,16 @@ function DocLensView:update()
         if p and not p.image then need_restore = true end
       end
       DocLensView.enforce_global_canvas_lru(self, pinned)
-      if need_restore then
+      if need_restore and not restored then
         self:schedule_viewport_render(true)
       end
     end
     local sy = self.scroll.y or 0
     local sty = self.scroll.to.y or 0
-    if math.abs(sy - (self._last_vp_scroll_y or 0)) > 20 * SCALE
+    if restored then
+      self._last_vp_scroll_y, self._last_vp_scroll_to_y = sy, sty
+      self:schedule_viewport_render(true)
+    elseif math.abs(sy - (self._last_vp_scroll_y or 0)) > 20 * SCALE
        or math.abs(sty - (self._last_vp_scroll_to_y or 0)) > 20 * SCALE
     then
       self._last_vp_scroll_y = sy
@@ -2573,9 +2638,15 @@ function DocLensView:on_mouse_pressed(button, x, y, clicks)
   end
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
-    return self.md_view:on_mouse_pressed(button, x, y, clicks)
+    local y_before = self.md_view.scroll.to.y
+    local handled = self.md_view:on_mouse_pressed(button, x, y, clicks)
+    self:note_scroll_input(self.md_view, y_before)
+    return handled
   end
-  return DocLensView.super.on_mouse_pressed(self, button, x, y, clicks)
+  local y_before = self.scroll.to.y
+  local handled = DocLensView.super.on_mouse_pressed(self, button, x, y, clicks)
+  self:note_scroll_input(self, y_before)
+  return handled
 end
 
 function DocLensView:on_mouse_released(button, x, y)
@@ -2609,12 +2680,17 @@ function DocLensView:on_mouse_moved(x, y, dx, dy)
   end
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
+    local y_before = self.md_view.scroll.to.y
     local res = self.md_view:on_mouse_moved(x, y, dx, dy)
+    self:note_scroll_input(self.md_view, y_before)
     self.cursor = self.md_view.cursor or "ibeam"
     return res
   end
   self.cursor = "arrow"
-  return DocLensView.super.on_mouse_moved(self, x, y, dx, dy)
+  local y_before = self.scroll.to.y
+  local res = DocLensView.super.on_mouse_moved(self, x, y, dx, dy)
+  self:note_scroll_input(self, y_before)
+  return res
 end
 
 function DocLensView:on_mouse_left()
@@ -2648,6 +2724,7 @@ function DocLensView:on_mouse_wheel(y, x)
 
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
+    local y_before = self.md_view.scroll.to.y
     if dx ~= 0 then
       self.md_view.scroll.to.x = self.md_view.scroll.to.x - dx * step
     end
@@ -2655,6 +2732,7 @@ function DocLensView:on_mouse_wheel(y, x)
       self.md_view.scroll.to.y = self.md_view.scroll.to.y - dy * step
     end
     self.md_view:clamp_scroll_position()
+    if dy ~= 0 then self:note_scroll_input(self.md_view, y_before) end
     core.redraw = true
     return true
   end
@@ -2668,6 +2746,7 @@ function DocLensView:on_mouse_wheel(y, x)
       end
       return true
     end
+    local y_before = self.scroll.to.y
     if dx ~= 0 then
       self.scroll.to.x = self.scroll.to.x - dx * step
     end
@@ -2675,6 +2754,7 @@ function DocLensView:on_mouse_wheel(y, x)
       self.scroll.to.y = self.scroll.to.y - dy * step
     end
     self:clamp_scroll_position()
+    if dy ~= 0 then self:note_scroll_input(self, y_before) end
     self:schedule_viewport_render(false)
     core.redraw = true
     return true
