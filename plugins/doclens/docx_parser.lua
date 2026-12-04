@@ -878,7 +878,16 @@ local function collect_omml_preview(math_node)
   walk_m(math_node)
   local txt = trim(table.concat(parts):gsub("%s+", " "))
   if #txt > 120 then
-    txt = txt:sub(1, 117) .. "..."
+    local n = 117
+    while n > 0 do
+      local b = txt:byte(n + 1)
+      if b and b >= 0x80 and b < 0xC0 then
+        n = n - 1
+      else
+        break
+      end
+    end
+    txt = txt:sub(1, n) .. "..."
   end
   return txt
 end

@@ -84,6 +84,15 @@ local SUPPORTED_PDF = {
   pdf = true,
 }
 
+local function safe_lower(s)
+  if type(s) ~= "string" then return "" end
+  local ok, res = pcall(string.ulower, s)
+  if ok and type(res) == "string" then
+    return res
+  end
+  return s:lower()
+end
+
 local function tr(s)
   local locale = package.loaded["plugins.locale_zh_cn"]
   if locale and locale.enabled and type(locale.tr) == "function" then
@@ -336,11 +345,11 @@ function DocLensView:dispose()
   if self.exact_pdf_path then
     local still_used = false
     local target = common.normalize_path(self.exact_pdf_path)
-    if PLATFORM == "Windows" then target = target:ulower() end
+    if PLATFORM == "Windows" then target = safe_lower(target) end
     for _, v in ipairs(active_views) do
       if v.exact_pdf_path then
         local other = common.normalize_path(v.exact_pdf_path)
-        if PLATFORM == "Windows" then other = other:ulower() end
+        if PLATFORM == "Windows" then other = safe_lower(other) end
         if other == target then
           still_used = true
           break
@@ -1653,7 +1662,29 @@ function DocLensView:load_exact_mode(force)
   end
 end
 
+local function is_office_lock_file(path)
+  local base = common.basename(path or "")
+  if type(base) ~= "string" or base:sub(1, 2) ~= "~$" then
+    return false
+  end
+  return docx_parser.detect_format(path) == "unknown"
+end
+
 function DocLensView:load_current_mode(force)
+  if is_office_lock_file(self.path) then
+    self:cancel_active_tasks()
+    self.loading = false
+    self.bg_rendering = false
+    self.progress_indeterminate = false
+    local locale = package.loaded["plugins.locale_zh_cn"]
+    if locale and locale.enabled then
+      self.error_message = "这是 Microsoft Office 打开文档时生成的临时锁文件（~$ 开头），并非文档正文；请打开不带 ~$ 前缀的原文件。"
+    else
+      self.error_message = "This is a temporary Microsoft Office lock file (~$...), not a document. Please open the original file without the ~$ prefix."
+    end
+    core.redraw = true
+    return
+  end
   self.signature = file_signature(self.path)
   self.stat_signature = exact_backend.quick_stat_sig(self.path)
   if self.mode == "exact" then

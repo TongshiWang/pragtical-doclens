@@ -20,9 +20,37 @@ local function next_id(prefix)
   return string.format("%s_%d_%d", prefix or "job", math.floor((system.get_time() or 0) * 1000) % 1000000, job_seq)
 end
 
+local function safe_lower(s)
+  if type(s) ~= "string" then return "" end
+  local ok, res = pcall(string.ulower, s)
+  if ok and type(res) == "string" then
+    return res
+  end
+  return s:lower()
+end
+
+local function truncate_utf8_bytes(s, max_bytes)
+  if type(s) ~= "string" or #s <= max_bytes then
+    return s or ""
+  end
+  local n = max_bytes
+  while n > 0 do
+    local b = s:byte(n + 1)
+    if b and b >= 0x80 and b < 0xC0 then
+      n = n - 1
+    else
+      break
+    end
+  end
+  if n <= 0 then
+    return "doc"
+  end
+  return s:sub(1, n)
+end
+
 local function path_hash(str)
   local first, second = 5381, 0
-  local key = (PLATFORM == "Windows") and common.normalize_path(str):ulower() or str
+  local key = (PLATFORM == "Windows") and safe_lower(common.normalize_path(str)) or str
   for i = 1, #key do
     local b = key:byte(i)
     first = (first * 33 + b) % 4294967296
@@ -35,7 +63,7 @@ function backend.cache_dir_for(path)
   local norm = common.normalize_path(path)
   local leaf = norm:match("([^/\\]+)$") or norm
   local base = leaf:gsub('[%c<>:"/\\|?* ]', "_")
-  if #base > 32 then base = base:sub(1, 32) end
+  if #base > 32 then base = truncate_utf8_bytes(base, 32) end
   return CACHE_ROOT .. PATHSEP .. base .. "-" .. path_hash(norm)
 end
 
@@ -138,7 +166,7 @@ local prune_scheduled = false
 
 local function cache_dir_key(dir)
   local norm = common.normalize_path(dir or "")
-  return (PLATFORM == "Windows") and norm:ulower() or norm
+  return (PLATFORM == "Windows") and safe_lower(norm) or norm
 end
 
 local function dir_size_bytes(path)
@@ -855,7 +883,7 @@ function backend.release_pdf_handle(pdf_path)
     pdf_path = norm,
   }, {
     priority = "low",
-    coalesce_key = "close:" .. norm:ulower(),
+    coalesce_key = "close:" .. safe_lower(norm),
     timeout_ms = 5000,
   }, nil, function() end)
 end

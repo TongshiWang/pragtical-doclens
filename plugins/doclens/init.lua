@@ -33,7 +33,11 @@ local cfg = config.plugins.doclens
 
 local function norm_key(path)
   local p = common.normalize_path(path or "")
-  return (PLATFORM == "Windows") and p:ulower() or p
+  if PLATFORM == "Windows" then
+    local ok, low = pcall(string.ulower, p)
+    return ok and low or p:lower()
+  end
+  return p
 end
 
 -- Capture OS CLI file arguments at load time so deferred CLI opens are tagged source = "os"
