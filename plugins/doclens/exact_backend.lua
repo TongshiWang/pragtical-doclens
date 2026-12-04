@@ -6,7 +6,8 @@ local json = require "core.json"
 
 local backend = {}
 
-backend.CACHE_SCHEMA_VERSION = 2
+-- v3 invalidates PDF exports and page images made before TOC repair.
+backend.CACHE_SCHEMA_VERSION = 3
 backend.DEFAULT_DISK_CACHE_LIMIT_MB = 512
 
 local CACHE_ROOT = USERDIR .. PATHSEP .. "cache" .. PATHSEP .. "doclens"
@@ -505,8 +506,9 @@ local function run_win_helper(job, opts, handle)
         if line ~= "" then
           local ok_j, msg = pcall(json.decode, line)
           if ok_j and type(msg) == "table" then
-            if type(msg.owned_com_pid) == "number" and msg.owned_com_pid > 0 and handle then
-              handle.owned_com_pid = msg.owned_com_pid
+            if type(msg.owned_com_pid) == "number" and handle then
+              -- 0 explicitly clears an earlier converter's private PID on fallback.
+              handle.owned_com_pid = msg.owned_com_pid > 0 and msg.owned_com_pid or nil
             end
             if msg.event == "done" or msg.ok ~= nil then
               final_res = msg

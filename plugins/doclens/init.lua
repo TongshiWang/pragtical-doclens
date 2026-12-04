@@ -177,6 +177,19 @@ end)
 --------------------------------------------------------------------------------
 -- Commands, Keybindings, TreeView Context Menu, View Menu & StatusView
 --------------------------------------------------------------------------------
+-- Space is not an SDL modifier. Track its press/release and clear it on focus loss
+-- so switching applications while holding Space cannot leave the viewer in hand mode.
+local host_on_event = core.on_event
+function core.on_event(event, ...)
+  local key = (...)
+  if event == "keypressed" and key == "space" then
+    DocLensView.space_down = true
+  elseif (event == "keyreleased" and key == "space") or event == "focuslost" then
+    DocLensView.space_down = false
+  end
+  return host_on_event(event, ...)
+end
+
 local function active_doclens()
   if core.active_view and core.active_view:is(DocLensView) then
     return true, core.active_view
@@ -203,6 +216,47 @@ command.add(active_doclens, {
   end,
   ["doclens:reveal-in-folder"] = function(v)
     if v.path then DocLensView.reveal_in_folder(v.path) end
+  end,
+})
+
+local function active_exact()
+  local ok, v = active_doclens()
+  if ok and v.mode == "exact" and v.exact_ready then return true, v end
+  return false
+end
+local function active_search()
+  local ok, v = active_exact()
+  if ok and v.exact_text and v.exact_text.find.open then return true, v.exact_text end
+  return false
+end
+command.add(active_exact, {
+  ["doclens:toggle-fullscreen"] = function(v) v:toggle_fullscreen() end,
+  ["doclens:find"] = function(v) v:open_exact_search() end,
+  ["doclens:find-next"] = function(v)
+    if not v.exact_text or not v.exact_text.find.open then v:open_exact_search() end
+    if v.exact_text then v.exact_text:step(1) end
+  end,
+  ["doclens:find-previous"] = function(v)
+    if not v.exact_text or not v.exact_text.find.open then v:open_exact_search() end
+    if v.exact_text then v.exact_text:step(-1) end
+  end,
+})
+local find_commands = {
+  ["doclens:find-paste"] = function(t) t:input(system.get_clipboard()) end,
+  ["doclens:find-enter"] = function(t) t:step(1) end,
+  ["doclens:find-shift-enter"] = function(t) t:step(-1) end,
+}
+for _, action in ipairs({"backspace", "delete", "left", "right", "home", "end"}) do
+  find_commands["doclens:find-" .. action] = function(t) t:edit(action) end
+end
+command.add(active_search, find_commands)
+command.add(function()
+  local ok, v = active_doclens()
+  if ok and ((v.exact_text and v.exact_text.find.open) or v:is_fullscreen()) then return true, v end
+  return false
+end, {
+  ["doclens:escape"] = function(v)
+    if not v:close_exact_search() then v:leave_fullscreen() end
   end,
 })
 
@@ -235,6 +289,20 @@ keymap.add {
   ["pagedown"] = "doclens:next-page",
   ["pageup"] = "doclens:prev-page",
   ["ctrl+c"] = "doclens:copy",
+  ["ctrl+shift+f11"] = "doclens:toggle-fullscreen",
+  ["ctrl+f"] = "doclens:find",
+  ["f3"] = "doclens:find-next",
+  ["shift+f3"] = "doclens:find-previous",
+  ["return"] = "doclens:find-enter",
+  ["shift+return"] = "doclens:find-shift-enter",
+  ["escape"] = "doclens:escape",
+  ["left"] = "doclens:find-left",
+  ["right"] = "doclens:find-right",
+  ["home"] = "doclens:find-home",
+  ["end"] = "doclens:find-end",
+  ["backspace"] = "doclens:find-backspace",
+  ["delete"] = "doclens:find-delete",
+  ["ctrl+v"] = "doclens:find-paste",
 }
 
 if core.menu_view and core.menu_view.register then

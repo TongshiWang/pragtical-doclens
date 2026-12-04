@@ -11,6 +11,8 @@ local docx_parser = require "plugins.doclens.docx_parser"
 local pptx_parser = require "plugins.doclens.pptx_parser"
 local exact_backend = require "plugins.doclens.exact_backend"
 local md_layout = require "plugins.doclens.md_layout"
+local ExactText = require "plugins.doclens.exact_text_view"
+local fullscreen = require "plugins.doclens.fullscreen"
 
 ---@class plugins.doclens.view : core.view
 local DocLensView = View:extend()
@@ -93,10 +95,14 @@ local function safe_lower(s)
   return s:lower()
 end
 
+local exact_zh = {
+  ["Pan"] = "拖动", ["Select Text"] = "选字", ["Fullscreen"] = "全屏", ["Exit Fullscreen"] = "退出全屏",
+  ["Find in document"] = "在文档中查找", ["PDF text unavailable — install PDFium or pdftotext"] = "无 PDF 文本提取器，请安装 PDFium 或 pdftotext",
+}
 local function tr(s)
   local locale = package.loaded["plugins.locale_zh_cn"]
   if locale and locale.enabled and type(locale.tr) == "function" then
-    return locale.tr(s)
+    return exact_zh[s] or locale.tr(s)
   end
   return s
 end
@@ -332,6 +338,8 @@ end
 function DocLensView:dispose()
   if self._disposed then return end
   self._disposed = true
+  self:leave_fullscreen()
+  self:close_exact_text()
   self.load_generation = (self.load_generation or 0) + 1
   self.viewport_render_gen = (self.viewport_render_gen or 0) + 1
   self.hd_rerender_gen = (self.hd_rerender_gen or 0) + 1
@@ -374,6 +382,64 @@ end
 
 function DocLensView:toolbar_height()
   return common.round(34 * SCALE)
+end
+
+function DocLensView:exact_search_height()
+  return self.mode == "exact" and self.exact_text and self.exact_text.find.open
+    and common.round(29 * SCALE) or 0
+end
+
+function DocLensView:close_exact_text()
+  if self.exact_text then self.exact_text:close(); self.exact_text = nil end
+  self._pan_button, self._pan_space = nil, nil
+end
+
+function DocLensView:ensure_exact_text()
+  if self.mode ~= "exact" or not self.exact_ready then return end
+  if not self.exact_text then
+    local cfg = self:get_config()
+    self.exact_text = ExactText.new(self, tr, self.exact_pdf_path, {
+      cache_dir = exact_backend.cache_dir_for(self.path),
+      signature = table.concat({tostring(self.signature), tostring(self.exact_backend_used),
+        tostring(exact_backend.quick_stat_sig(self.exact_pdf_path or "")),
+        self.show_revisions and "markup" or "plain"}, ":"),
+      pdfium_path = cfg.pdfium_path,
+    })
+  end
+  return self.exact_text
+end
+
+function DocLensView:open_exact_search()
+  local t = self:ensure_exact_text()
+  if t then
+    local anchor = self:exact_zoom_anchor()
+    t:open_search()
+    self:layout_exact_pages()
+    self:restore_exact_zoom_anchor(anchor)
+  end
+end
+
+function DocLensView:close_exact_search()
+  local t = self.exact_text
+  if t and t.find.open then
+    local anchor = self:exact_zoom_anchor()
+    t:close_search()
+    self:layout_exact_pages()
+    self:restore_exact_zoom_anchor(anchor)
+    return true
+  end
+end
+
+function DocLensView:on_text_input(text)
+  return self.exact_text and self.exact_text:input(text)
+end
+
+function DocLensView:on_ime_text_editing(text)
+  if self.exact_text and self.exact_text.find.open then
+    self.exact_text.find.composition = text
+    core.redraw = true
+    return true
+  end
 end
 
 function DocLensView:get_name()
@@ -483,7 +549,7 @@ function DocLensView:get_scroll_ratio()
     return common.clamp(self.md_view.scroll.to.y / max_y, 0, 1)
   elseif self.mode == "exact" then
     local th = self:toolbar_height()
-    local max_y = math.max(1, self:get_scrollable_size() - math.max(1, self.size.y - th))
+    local max_y = math.max(1, (self.exact_content_h or 0) - math.max(1, self.size.y - th))
     return common.clamp(self.scroll.to.y / max_y, 0, 1)
   end
   return 0
@@ -500,7 +566,7 @@ function DocLensView:apply_scroll_ratio(ratio)
     self.pending_scroll_sync = nil
   elseif self.mode == "exact" and self.exact_ready then
     local th = self:toolbar_height()
-    local max_y = math.max(0, self:get_scrollable_size() - math.max(1, self.size.y - th))
+    local max_y = math.max(0, (self.exact_content_h or 0) - math.max(1, self.size.y - th))
     local target = ratio * max_y
     self.scroll.y = target
     self.scroll.to.y = target
@@ -522,6 +588,50 @@ function DocLensView:get_reading_heading_positions()
   local total_h = mv:get_scrollable_size()
   local md_max_y = math.max(1, total_h - (mv.size and mv.size.y or 0))
   local headings = {}
+  local has_headings = false
+  for _, block in ipairs(mv.blocks) do
+    if block.type == "heading" and normalize_anchor_text(block.text) ~= "" then
+      has_headings = true
+      break
+    end
+  end
+  if not has_headings and self.exact_anchors and #self.exact_anchors > 0 then
+    -- A repaired TOC can anchor titles that were ordinary paragraphs in the
+    -- original DOCX. Require complete, unique paragraph text; never use a
+    -- chapter-number prefix or a clipped fragment of a TOC row.
+    local candidates, seen = {}, {}
+    for _, anchor in ipairs(self.exact_anchors) do
+      local key = normalize_anchor_text(anchor.text)
+      if key ~= "" then candidates[key] = anchor end
+    end
+    local virtual = mv.layout and mv.layout.virtualized and mv.virtual_metrics
+    local y = 0
+    for i, block in ipairs(mv.blocks) do
+      local key = block.type == "paragraph" and normalize_anchor_text(block.text)
+      if key and candidates[key] then seen[key] = seen[key] == nil and y or false end
+      if virtual then y = y + ((virtual.steps and virtual.steps[i]) or virtual.estimate or 48) end
+    end
+    if not virtual then
+      local lines = {}
+      for _, cmd in ipairs(mv.layout and mv.layout.commands or {}) do
+        if cmd.type == "text" and cmd.fragments then
+          local parts = {}
+          for _, frag in ipairs(cmd.fragments) do parts[#parts + 1] = frag.text or "" end
+          local key = normalize_anchor_text(table.concat(parts))
+          if seen[key] then lines[key] = lines[key] == nil and (cmd.y or 0) or false end
+        end
+      end
+      seen = lines
+    end
+    for key, pos in pairs(seen) do
+      if pos then
+        headings[#headings + 1] = { level = candidates[key].level or 1, text = candidates[key].text,
+          norm = key, y = pos, exact_title = true }
+      end
+    end
+    table.sort(headings, function(a, b) return a.y < b.y end)
+    return headings, md_max_y
+  end
 
   if mv.layout and mv.layout.virtualized and mv.virtual_metrics then
     local m = mv.virtual_metrics
@@ -639,10 +749,11 @@ function DocLensView:build_scroll_anchor_pairs(reading_headings_override, readin
       local ei = 1
       for _, rh in ipairs(reading_headings) do
         if ei > #self.exact_anchors then break end
-        local limit = math.min(#self.exact_anchors, ei + 7)
+        local limit = rh.exact_title and #self.exact_anchors or math.min(#self.exact_anchors, ei + 7)
         for j = ei, limit do
           local ea = self.exact_anchors[j]
-          if anchor_text_matches(rh.norm, normalize_anchor_text(ea.text)) then
+          local key = normalize_anchor_text(ea.text)
+          if rh.norm == key or (not rh.exact_title and anchor_text_matches(rh.norm, key)) then
             local p = self.exact_pages_map[tonumber(ea.page) or 0]
             if p then
               local ey = (p.y_offset or 0) + common.clamp(tonumber(ea.y_ratio) or 0, 0, 1) * (p.target_h or p.orig_h or 0)
@@ -827,8 +938,8 @@ function DocLensView:apply_restored_scroll()
   return true
 end
 
-function DocLensView:note_scroll_input(target, previous_y)
-  if self._restored_scroll_y and target.scroll.to.y ~= previous_y then
+function DocLensView:note_scroll_input(target, previous_y, intentional)
+  if self._restored_scroll_y and (intentional or target.scroll.to.y ~= previous_y) then
     self._restored_scroll_y = nil
   end
 end
@@ -1600,6 +1711,7 @@ function DocLensView:dispatch_viewport_render()
 end
 
 function DocLensView:load_exact_mode(force)
+  self:close_exact_text()
   self:cancel_active_tasks()
   local gen = self.load_generation + 1
   self.load_generation = gen
@@ -1776,6 +1888,10 @@ function DocLensView:set_mode(target_mode)
   self.pending_scroll_ratio = self.pending_scroll_sync.ratio
   -- A pixel offset belongs to its original layout, not the newly selected mode.
   self._restored_scroll_y = nil
+  if target_mode == "reading" then
+    self:close_exact_text()
+    self:leave_fullscreen()
+  end
   self.mode = target_mode
   if self.on_mode_changed then
     pcall(self.on_mode_changed, target_mode)
@@ -1872,8 +1988,9 @@ function DocLensView:layout_exact_pages()
   local pad_x = style.padding.x * 1.5
   local pad_y = style.padding.y
   local gap_y = common.round(14 * SCALE)
-  local avail_w = math.max(180, (self.size.x > 0 and self.size.x or 900) - pad_x * 2)
-  local avail_h = math.max(240, ((self.size.y > 0 and self.size.y or 740) - self:toolbar_height()) - pad_y * 2)
+  local _, _, viewport_w, viewport_h = self:get_content_bounds()
+  local avail_w = math.max(1, (viewport_w > 0 and viewport_w or 900) - pad_x * 2)
+  local avail_h = math.max(1, (viewport_h > 0 and viewport_h or 740) - pad_y * 2)
 
   local max_page_w = 0
   local cur_y = pad_y
@@ -1886,13 +2003,13 @@ function DocLensView:layout_exact_pages()
       local base_display_w = math.min(p.orig_w, common.round(794 * SCALE))
       target_w = common.round(base_display_w * self.zoom_scale)
     end
-    target_w = common.clamp(target_w, 120, 4800)
     local ratio = p.orig_h / math.max(1, p.orig_w)
-    local target_h = common.clamp(common.round(target_w * ratio), 80, 6400)
-    if self.is_presentation and self.zoom_mode == "fit" and target_h > avail_h then
-      target_h = math.max(180, avail_h)
-      target_w = common.round(target_h / ratio)
+    target_w = math.min(target_w, 4800, 6400 / ratio)
+    if self.is_presentation and self.zoom_mode == "fit" then
+      target_w = math.min(target_w, avail_h / ratio)
     end
+    target_w = math.max(1, math.floor(target_w))
+    local target_h = math.max(1, common.round(target_w * ratio))
 
     if p.target_w ~= target_w or p.target_h ~= target_h then
       p.target_w = target_w
@@ -1907,8 +2024,49 @@ function DocLensView:layout_exact_pages()
     if target_w > max_page_w then max_page_w = target_w end
   end
 
-  self.exact_content_w = max_page_w + pad_x * 2
+  self.exact_content_w = math.ceil(max_page_w + pad_x * 2)
   self.exact_content_h = cur_y - gap_y + pad_y
+  local content_w = math.max(viewport_w, self.exact_content_w)
+  for _, p in ipairs(self.exact_pages) do
+    p.x_offset = math.floor((content_w - p.target_w) / 2)
+  end
+  self:clamp_scroll_position()
+  self.scroll.x = common.clamp(self.scroll.x, 0, math.max(0, self.exact_content_w - viewport_w))
+  self.scroll.y = common.clamp(self.scroll.y, 0, math.max(0, self.exact_content_h - viewport_h))
+end
+
+-- Shared by canvas, zoom anchoring, text hit tests and overlays.
+function DocLensView:exact_page_rect(p)
+  local x, y = self:get_content_bounds()
+  return x + (p.x_offset or 0) - self.scroll.x, y + p.y_offset - self.scroll.y,
+    p.target_w, p.target_h
+end
+
+function DocLensView:exact_zoom_anchor()
+  local bx, by, bw, bh = self:get_content_bounds()
+  local cx, cy = bx + bw / 2, by + bh / 2
+  local best, distance
+  for _, p in ipairs(self.exact_pages) do
+    local _, y, _, h = self:exact_page_rect(p)
+    local d = math.max(y - cy, cy - y - h, 0)
+    if not best or d < distance then best, distance = p, d end
+    if d == 0 then break end
+  end
+  if best then
+    local x, y, w, h = self:exact_page_rect(best)
+    return {page = best, x = (cx - x) / w, y = (cy - y) / h}
+  end
+end
+
+function DocLensView:restore_exact_zoom_anchor(anchor)
+  if not anchor then return end
+  local _, _, w, h = self:get_content_bounds()
+  local p = anchor.page
+  self.scroll.to.x = p.x_offset + anchor.x * p.target_w - w / 2
+  self.scroll.to.y = p.y_offset + anchor.y * p.target_h - h / 2
+  self:clamp_scroll_position()
+  self.scroll.x, self.scroll.y = self.scroll.to.x, self.scroll.to.y
+  self:update_scrollbar()
 end
 
 function DocLensView:ensure_page_scaled(p)
@@ -2006,38 +2164,30 @@ function DocLensView:trigger_hd_rerender()
   end
 end
 
-function DocLensView:zoom_in()
+function DocLensView:zoom_by(delta)
   if self.mode ~= "exact" then return end
+  local anchor = self:exact_zoom_anchor()
   if self.zoom_mode == "fit" and self.exact_pages[1] then
     local p = self.exact_pages[1]
     local base_display_w = math.min(p.orig_w, common.round(794 * SCALE))
     self.zoom_scale = common.clamp((p.target_w or base_display_w) / math.max(1, base_display_w), 0.5, 3.0)
   end
   self.zoom_mode = "fixed"
-  self.zoom_scale = common.clamp(common.round((self.zoom_scale + 0.15) * 100) / 100, 0.5, 3.0)
+  self.zoom_scale = common.clamp(common.round((self.zoom_scale + delta) * 100) / 100, 0.5, 3.0)
   self.hd_rerender_gen = self.hd_rerender_gen + 1
   self.hd_rerender_due = system.get_time() + 0.20
   self:layout_exact_pages()
+  self:restore_exact_zoom_anchor(anchor)
+  self:schedule_viewport_render(false)
   core.redraw = true
 end
 
-function DocLensView:zoom_out()
-  if self.mode ~= "exact" then return end
-  if self.zoom_mode == "fit" and self.exact_pages[1] then
-    local p = self.exact_pages[1]
-    local base_display_w = math.min(p.orig_w, common.round(794 * SCALE))
-    self.zoom_scale = common.clamp((p.target_w or base_display_w) / math.max(1, base_display_w), 0.5, 3.0)
-  end
-  self.zoom_mode = "fixed"
-  self.zoom_scale = common.clamp(common.round((self.zoom_scale - 0.15) * 100) / 100, 0.5, 3.0)
-  self.hd_rerender_gen = self.hd_rerender_gen + 1
-  self.hd_rerender_due = system.get_time() + 0.20
-  self:layout_exact_pages()
-  core.redraw = true
-end
+function DocLensView:zoom_in() self:zoom_by(0.15) end
+function DocLensView:zoom_out() self:zoom_by(-0.15) end
 
 function DocLensView:zoom_fit()
   if self.mode ~= "exact" then return end
+  local anchor = self:exact_zoom_anchor()
   self.zoom_mode = "fit"
   self.zoom_scale = 1.0
   self.hd_rerender_gen = self.hd_rerender_gen + 1
@@ -2050,6 +2200,7 @@ function DocLensView:zoom_fit()
     p.scaled_src = nil
   end
   self:layout_exact_pages()
+  self:restore_exact_zoom_anchor(anchor)
   self:enforce_canvas_lru()
   self:schedule_viewport_render(false)
   core.redraw = true
@@ -2110,7 +2261,9 @@ function DocLensView:get_scrollable_size()
   if self.mode ~= "exact" then
     return 0
   end
-  return self.exact_content_h or 0
+  -- View's scrollbar gestures subtract the full View size, not the page viewport.
+  local _, _, _, viewport_h = self:get_content_bounds()
+  return (self.exact_content_h or 0) + self.size.y - viewport_h
 end
 
 function DocLensView:get_h_scrollable_size()
@@ -2121,8 +2274,35 @@ function DocLensView:get_h_scrollable_size()
 end
 
 function DocLensView:get_content_bounds()
-  local th = self:toolbar_height()
+  local th = self:toolbar_height() + self:exact_search_height()
   return self.position.x, self.position.y + th, self.size.x, math.max(0, self.size.y - th)
+end
+
+function DocLensView:is_fullscreen() return fullscreen.is_active(self) end
+function DocLensView:toggle_fullscreen() return fullscreen.toggle(self) end
+function DocLensView:leave_fullscreen() return fullscreen.leave(self) end
+
+function DocLensView:on_fullscreen_geometry_changed()
+  if self.mode == "exact" and self.exact_ready then
+    self._last_exact_layout_w, self._last_exact_layout_h = self.size.x, self.size.y
+    self:layout_exact_pages()
+    self:update_scrollbar()
+    self:update_current_page()
+    self:schedule_viewport_render(false)
+  end
+end
+
+function DocLensView:update_scrollbar()
+  if self.mode ~= "exact" then return DocLensView.super.update_scrollbar(self) end
+  local x, y, w, h = self:get_content_bounds()
+  local function update(bar, extent, current, viewport)
+    bar:set_size(x, y, w, h, extent)
+    local limit = extent - viewport
+    bar:set_percent(limit > 0 and current / limit or 0)
+    bar:update()
+  end
+  update(self.v_scrollbar, self.exact_content_h or 0, self.scroll.y, h)
+  update(self.h_scrollbar, self.exact_content_w or 0, self.scroll.x, w)
 end
 
 function DocLensView.open_with_other_app(path)
@@ -2268,13 +2448,16 @@ function DocLensView:update()
     if prev_w ~= self.size.x or (self.is_presentation and prev_h ~= self.size.y) then
       self._last_exact_layout_w = self.size.x
       self._last_exact_layout_h = self.size.y
-      if self.zoom_mode == "fit" then
-        self:layout_exact_pages()
-      end
+      self:layout_exact_pages()
+      self:update_scrollbar()
     end
     local restored = self:apply_restored_scroll()
     if self._restored_scroll_y then return end -- viewport has not been laid out yet
     self:update_current_page()
+    if is_active then
+      local text = self:ensure_exact_text()
+      if text then text:visible(self:get_visible_page_indices()) end
+    end
     if just_activated then
       local vis = self:get_visible_page_indices()
       local pinned, need_restore = {}, false
@@ -2332,6 +2515,16 @@ function DocLensView:build_toolbar_buttons()
     x = x + w + gap
   end
 
+  if self.mode == "exact" then
+    local full = self:is_fullscreen()
+    add_btn("fullscreen", full and tr("Exit Fullscreen") or tr("Fullscreen"), full, not self.exact_ready, function()
+      self:toggle_fullscreen()
+    end)
+    add_btn("pan", self.exact_hand and tr("Pan") or tr("Select Text"), self.exact_hand, not self.exact_ready, function()
+      self.exact_hand = not self.exact_hand
+      core.redraw = true
+    end)
+  end
   if not self.is_pdf then
     add_btn("reading", tr("Reading Mode"), self.mode == "reading", false, function()
       self:set_mode("reading")
@@ -2412,6 +2605,10 @@ function DocLensView:draw_toolbar()
     if ix + iw < max_right then
       common.draw_text(style.font, style.dim, info_text, "left", ix, py, iw + 10, th)
     end
+  end
+
+  if self:exact_search_height() > 0 then
+    self.exact_text:draw_search(px, py + th, pw, self:exact_search_height())
   end
 
   -- Thin real-time streaming bar under toolbar while remaining pages continue loading
@@ -2537,8 +2734,6 @@ end
 function DocLensView:draw_exact_pages()
   local bx, by, bw, bh = self:get_content_bounds()
   core.push_clip_rect(bx, by, bw, bh)
-  local ox, oy = self:get_content_offset()
-  local page_start_y_base = oy + self:toolbar_height()
   local saw_missing = false
 
   for _, p in ipairs(self.exact_pages) do
@@ -2548,18 +2743,13 @@ function DocLensView:draw_exact_pages()
     local p_bot = p_top + th
     if p_bot >= self.scroll.y - 120 and p_top <= self.scroll.y + bh + 120 then
       local scaled = self:ensure_page_scaled(p)
-      local draw_x
-      if tw + style.padding.x * 2 <= bw then
-        draw_x = bx + math.floor((bw - tw) / 2)
-      else
-        draw_x = ox + math.floor(style.padding.x * 1.5)
-      end
-      local draw_y = page_start_y_base + p.y_offset
+      local draw_x, draw_y = self:exact_page_rect(p)
       renderer.draw_rect(draw_x - 1, draw_y - 1, tw + 2, th + 2, style.divider)
       renderer.draw_rect(draw_x, draw_y, tw, th, { 255, 255, 255, 255 })
       if scaled then
         self:touch_page_lru(p)
         renderer.draw_canvas(scaled, draw_x, draw_y)
+        if self.exact_text then self.exact_text:draw_page(p.index, draw_x, draw_y, tw, th) end
       else
         saw_missing = true
         local ph = string.format("%s %d / %d", tr("Rendering page"), p.index, #self.exact_pages)
@@ -2633,7 +2823,7 @@ function DocLensView:on_mouse_pressed(button, x, y, clicks)
     ebtn.action()
     return true
   end
-  if y < self.position.y + self:toolbar_height() then
+  if y < self.position.y + self:toolbar_height() + self:exact_search_height() then
     return true
   end
   if self.mode == "reading" and self.md_view then
@@ -2646,10 +2836,30 @@ function DocLensView:on_mouse_pressed(button, x, y, clicks)
   local y_before = self.scroll.to.y
   local handled = DocLensView.super.on_mouse_pressed(self, button, x, y, clicks)
   self:note_scroll_input(self, y_before)
-  return handled
+  if handled then return handled end
+  local bx, by, bw, bh = self:get_content_bounds()
+  if self.mode == "exact" and self.exact_ready and (button == "left" or button == "middle")
+      and x >= bx and x < bx+bw and y >= by and y < by+bh then
+    if button == "left" and not self._pan_space and not DocLensView.space_down and not self.exact_hand
+       and self.exact_text and self.exact_text:press(x, y, clicks) then
+      self.cursor = "ibeam"
+      return true
+    end
+    self._pan_button = button
+    self.scroll.to.x, self.scroll.to.y = self.scroll.x, self.scroll.y
+    self:note_scroll_input(self, y_before, true)
+    self.cursor = "hand"
+    return true
+  end
 end
 
 function DocLensView:on_mouse_released(button, x, y)
+  if button == self._pan_button then
+    self._pan_button = nil
+    self:schedule_viewport_render(false)
+    return true
+  end
+  if button == "left" and self.exact_text and self.exact_text:release() then return true end
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
     return self.md_view:on_mouse_released(button, x, y)
@@ -2658,6 +2868,26 @@ function DocLensView:on_mouse_released(button, x, y)
 end
 
 function DocLensView:on_mouse_moved(x, y, dx, dy)
+  if self._pan_button then
+    local prev_y = self.scroll.to.y
+    self.scroll.to.x = self.scroll.x - dx
+    self.scroll.to.y = self.scroll.y - dy
+    self:clamp_scroll_position()
+    self.scroll.x, self.scroll.y = self.scroll.to.x, self.scroll.to.y
+    self:note_scroll_input(self, prev_y, true)
+    self:update_scrollbar()
+    self:schedule_viewport_render(false)
+    self.cursor, core.redraw = "hand", true
+    return true
+  end
+  if self.exact_text and self.exact_text:drag(x, y) then return true end
+  if self.v_scrollbar.dragging or self.h_scrollbar.dragging then
+    local prev_y = self.scroll.to.y
+    local handled = DocLensView.super.on_mouse_moved(self, x, y, dx, dy)
+    self:note_scroll_input(self, prev_y, true)
+    self:schedule_viewport_render(false)
+    return handled
+  end
   local btn = self:hit_toolbar_button(x, y)
   local new_hov = btn and btn.id or nil
   if new_hov ~= self.hovered_btn_id then
@@ -2670,8 +2900,10 @@ function DocLensView:on_mouse_moved(x, y, dx, dy)
     self.hovered_err_btn_id = new_ehov
     core.redraw = true
   end
-  if y < self.position.y + self:toolbar_height() and not (self.md_view and self.md_view.selecting) then
-    self.cursor = new_hov and "hand" or "arrow"
+  if y < self.position.y + self:toolbar_height() + self:exact_search_height()
+     and not (self.md_view and self.md_view.selecting) then
+    self.cursor = new_hov and "hand" or (self:exact_search_height() > 0
+      and y >= self.position.y + self:toolbar_height() and "ibeam" or "arrow")
     return true
   end
   if self.error_message then
@@ -2690,6 +2922,11 @@ function DocLensView:on_mouse_moved(x, y, dx, dy)
   local y_before = self.scroll.to.y
   local res = DocLensView.super.on_mouse_moved(self, x, y, dx, dy)
   self:note_scroll_input(self, y_before)
+  if not res and self.mode == "exact" and self.exact_ready then
+    local is_text = not self._pan_space and not DocLensView.space_down and not self.exact_hand and self.exact_text
+      and self.exact_text:hit(x, y, true)
+    self.cursor = is_text and "ibeam" or "hand"
+  end
   return res
 end
 
@@ -2709,6 +2946,8 @@ function DocLensView:on_mouse_left()
 end
 
 function DocLensView:on_mouse_capture_lost()
+  self._pan_button, self._pan_space = nil, nil
+  if self.exact_text then self.exact_text:release() end
   if self.md_view then
     self.md_view:on_mouse_capture_lost()
   end
@@ -2764,10 +3003,14 @@ function DocLensView:on_mouse_wheel(y, x)
 end
 
 function DocLensView:has_selection()
-  return self.mode == "reading" and self.md_view ~= nil and self.md_view:has_selection()
+  if self.mode == "exact" then
+    return self.exact_text ~= nil and self.exact_text:selection() ~= nil
+  end
+  return self.md_view ~= nil and self.md_view:has_selection()
 end
 
 function DocLensView:copy_selection()
+  if self.mode == "exact" and self.exact_text then return self.exact_text:copy() end
   if self.mode == "reading" and self.md_view and self.md_view:has_selection() then
     self.md_view:copy_selection()
     return true

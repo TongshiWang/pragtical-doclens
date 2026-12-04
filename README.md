@@ -20,8 +20,8 @@
    - **Safe Security & Process Boundaries**: Every OOXML container runs pure-Lua Central Directory + Local File Header validation (blocking ZIP Slip, symlinks, and bombs). Local Microsoft Word & PowerPoint COM exports run via separate Office COM queues (`Word.Application` vs `PowerPoint.Application`, global Office concurrency = 1) with strict **fail-closed macro disable verification (`AutomationSecurity = 3` read-back check)** (`KWPS.Application` honors `AutomationSecurity = 3` too, whereas `KWPP.Application` ignores `AutomationSecurity = 3` writes and reads back `1`). All WinRT requests enforce strict request `id` matching on the shared singleton worker, and all Lua subprocess pipes avoid `process.stream:read("all")` (using non-blocking `proc:read_stdout(8192)` / `proc:read_stderr(4096)` loops) for compatibility on LuaJIT builds both before and after [`pragtical/pragtical#749`](https://github.com/pragtical/pragtical/pull/749).
    - **Cross-Tab Memory & Disk Cache Lifecycle**: Enforces both per-tab LRU (`canvas_memory_budget_mb`, default `128 MiB`) and a **global RAM Canvas cap across all open tabs** (`global_canvas_memory_budget_mb`, default `256 MiB` — background tabs evict before active tabs and restore seamlessly from disk PNGs). Cached conversions track `.last_access` timestamps under a configurable **Disk Cache Size Limit** (`disk_cache_limit_mb`, default `512 MiB`) with automatic stale temp cleanup and active-tab protection during both background pruning and `Clear DocLens Cache`.
    - **File Association Error Fallback**: Error cards wrap diagnostics cleanly and provide one-click **`Open With...`** (`rundll32 shell32.dll,OpenAs_RunDLL` on Windows, avoiding default-app self-reopen loops), **`Show in Folder`**, **`Reading Mode`**, and **`Retry`** buttons.
-   - **Presentation Capability Boundaries**: Exact Layout renders static exported slide frames (excluding slide animations, transitions, and embedded audio/video); search, text copy, and **Speaker Notes** are available in Reading Mode (`Ctrl+Shift+M`).
-   - Versioned atomic cache keyed by zero-I/O `mtime:size` stat polling + full-file streamed content fingerprint (`schema_version = 2`) prevents stale hits cleanly.
+   - **Presentation Capability Boundaries**: Exact Layout renders static exported slides (no animations, transitions, or audio/video playback). **Speaker Notes** remain available in Reading Mode (`Ctrl+Shift+M`).
+   - **Export Cache**: Exact Layout uses atomic, content-fingerprinted caching. Export cache `schema_version = 3` invalidates earlier entries so documents with stale Word table-of-contents page references are exported again. The export does not save changes to the source document.
 
 *(Note: Zero Chromium/CEF binaries are bundled with DocLens; OOXML unzip uses OS-built-in `tar`/`unzip`, while Exact Layout export and legacy format conversion rely on a local Office suite plus OS PDF rendering APIs or tools.)*
 
@@ -56,7 +56,7 @@
 
 ## Startup & Plugin Configuration
 
-Configure DocLens in **Tools > Settings > Plugins > DocLens** (`12` settings, including `global_canvas_memory_budget_mb` = `256 MiB`, `disk_cache_limit_mb` = `512 MiB`, `handle_pdf`, and `handle_presentations`):
+Configure DocLens in **Tools > Settings > Plugins > DocLens**. Settings include the global canvas budget (`global_canvas_memory_budget_mb`, `256 MiB` by default), disk cache limit (`disk_cache_limit_mb`, `512 MiB` by default), and `handle_pdf` / `handle_presentations` switches.
 
 - **Default View Mode (`default_mode`)**:
   - `Reading Mode` *(default)* — Fast theme-aware flow reading
@@ -67,6 +67,18 @@ Configure DocLens in **Tools > Settings > Plugins > DocLens** (`12` settings, in
   - `Reading Mode` — Always open OS-launched `.docx`/`.doc` files in Reading Mode
   - `Exact Layout Mode` — Always open OS-launched files directly in Exact Layout Mode (while keeping in-editor opens fast in Reading Mode, or vice versa)
   - `Remember Last Used Mode`
+
+### Word table of contents in Exact Layout
+
+On Windows, DocLens can restore a missing `_Toc…` bookmark in a `.doc` or `.docx` export when the TOC title matches exactly one body paragraph. It leaves the source file, valid entries, and ambiguous matches alone. After pagination, repaired titles can also anchor scrolling between Reading Mode and Exact Layout. Word uses COM; LibreOffice uses its bundled Python/UNO bridge when available and falls back to normal export otherwise.
+
+### Optional PDF text layer
+
+Exact Layout can select, copy, and search embedded text in PDFs and in Office exports that retain text. This layer is separate from page rendering:
+
+1. DocLens prefers a compatible local **PDFium** library loaded via LuaJIT FFI. Set `config.plugins.doclens.pdfium_path` to the absolute path of a compatible library (for example, `C:\path\to\pdfium.dll`) to override automatic discovery. PDFium is optional and no DLL is bundled.
+2. If PDFium is unavailable, DocLens can use **Poppler**'s `pdftotext -bbox-layout` command. Put Poppler on `PATH` or set `DOCLENS_PDFTOTEXT_PATH` to its executable. The same-named Xpdf command (including the version shipped with Git for Windows) does not provide bounding boxes and is skipped.
+3. With neither extractor, Exact Layout still renders, zooms, and pans. Text selection, search, and copy require an extractable text layer. Scans without embedded text are not searchable; DocLens does not perform OCR.
 
 ---
 
@@ -96,7 +108,16 @@ Office export latency is reported separately from on-demand PDF rasterization so
 | `Ctrl+Alt+R` | Toggle Tracked Revisions & Comments (Reading Mode & Word Markup PDF) | DocLens view |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom In / Out / Fit Width | Exact Layout Mode |
 | `PageDown` / `PageUp` | Next Page / Previous Page | Exact Layout Mode |
+| `Ctrl+Shift+F11` | Toggle document fullscreen (also available on the toolbar) | Exact Layout Mode |
+| `Ctrl+F` | Open or focus the document search bar | Exact Layout text layer |
+| `Enter` / `Shift+Enter` in search, or `F3` / `Shift+F3` | Next / previous search match | Exact Layout text layer |
+| `Ctrl+C` | Copy selected text | Reading Mode and Exact Layout text layer |
+| `Esc` | Close search if open; otherwise exit document fullscreen | Exact Layout Mode |
 | `F5` | Reload & clear view cache for current file | DocLens view |
+
+**Zoom and pan.** Zoom in and out around the viewport center, subject to the page edges. At high zoom, use the scrollbars or drag to reach the right and bottom edges. Middle-drag or hold `Space` and left-drag to pan in either toolbar mode. The toolbar button switches between **Pan** and **Select Text**. In **Pan**, left-drag anywhere in the page area. In **Select Text**, left-drag over text to select it, or left-drag in a blank area or on a page without available text to pan.
+
+**Search and fullscreen.** Search highlights matches and scrolls to the active result, including on other pages. Document fullscreen temporarily hides the editor panes. Exiting restores the previous window and pane layout; if Pragtical was already fullscreen, it stays fullscreen.
 
 ---
 
@@ -133,8 +154,7 @@ Copy `plugins/doclens/` into `<USERDIR>/plugins/doclens/` and restart Pragtical.
 
 ## Known Limitations & Roadmap
 
-- **Current Limitation**: Exact Layout Mode renders visual rasterized page canvases and does not yet support inline text selection or `Ctrl+F` search directly inside PDF pages. Press `Ctrl+Shift+M` anytime to switch to Reading Mode to search, select, and copy `.docx`/`.doc` text.
-- **Planned Next Milestone (v2)**: Overlay a lightweight, optional transparent text selection & `Ctrl+F` search layer on top of Exact Layout `Canvas` pages using extracted PDF character/word bounding boxes (`pdfium.dll` via LuaJIT FFI primary, `pdftotext -bbox-layout` CLI fallback), while keeping the existing WinRT rasterizer and dependency-free MIT core intact.
+- **Text extraction limits**: Selection and search use the PDF's embedded text and depend on how its producer encoded it. For Word or presentations, switch to Reading Mode (`Ctrl+Shift+M`) if the export has no usable text layer.
 - **Planned Side-by-Side Split Preview**: Add a one-click **Split Preview** toggle to the top toolbar to view the same Word/Presentation document side-by-side in linked **Reading Mode** (fast theme-aware reading, text selection/copy, search, and speaker notes) and **Exact Layout Mode** (native pagination, formulas, and complex tables), with bidirectional heading/slide anchor scroll sync and one-click collapse.
 
 ---

@@ -193,8 +193,90 @@ $script:AnchorsMs = 0.0
 $script:DocAnchors = @()
 $script:BackendErrors = @()
 
-function Get-WordHeadingAnchors {
+# Do not infer a heading from a chapter number alone. Keep the entire visible
+# title, including punctuation, and require a unique main-story paragraph.
+function Normalize-TocTitle {
+  param([string]$Text)
+  return ($Text.Normalize([Text.NormalizationForm]::FormKC) -replace '[\p{Cc}\p{Cf}\s]+', ' ').Trim()
+}
+
+function Repair-WordTocPageRefs {
   param($Doc)
+  $tocs = @($Doc.TablesOfContents | ForEach-Object { $_ })
+  if ($tocs.Count -eq 0) { return }
+  $ranges = @($tocs | ForEach-Object { [PSCustomObject]@{ Start = [int]$_.Range.Start; End = [int]$_.Range.End } })
+  $entries = @{}
+  $keys = @{}
+  $levels = @{}
+  foreach ($level in 1..9) {
+    try { $levels[[string]$Doc.Styles.Item(-19 - $level).NameLocal] = $level } catch {}
+  }
+  foreach ($toc in $tocs) {
+    foreach ($field in $toc.Range.Fields) {
+      if ([int]$field.Type -ne 37 -or $field.Locked) { continue } # wdFieldPageRef
+      $code = [string]$field.Code.Text
+      if ($code -notmatch '^\s*PAGEREF\s+"?(_Toc[a-z0-9_]+)"?(?:\s|$)') { continue }
+      $name = $Matches[1]
+      if ($Doc.Bookmarks.Exists($name)) { continue }
+      $p = $field.Code.Paragraphs.Item(1)
+      $prefix = $Doc.Range([int]$p.Range.Start, ([int]$field.Code.Start - 1))
+      # Word can report the beginning of the entire outer TOC field as the
+      # paragraph start of a nested field. Extract only the last visible row.
+      $title = Normalize-TocTitle (([string]$prefix.Text -split '[\r\n]')[-1])
+      if (-not $title) { continue }
+      $level = 1
+      try {
+        $localName = [string]$field.Result.Style.NameLocal
+        if ($levels.ContainsKey($localName)) { $level = $levels[$localName] }
+      } catch {}
+      if (-not $entries.ContainsKey($name)) { $entries[$name] = [System.Collections.Generic.List[object]]::new() }
+      $entries[$name].Add([PSCustomObject]@{ Title = $title; Level = $level })
+      $keys[$title] = $null
+    }
+  }
+  if ($keys.Count -eq 0) { return }
+
+  # Abort (rather than match a partial scan) if the exporter cannot bound the
+  # work. Do not search other stories, tables, or the TOCs themselves.
+  if ([int]$Doc.Paragraphs.Count -gt 10000) { return }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  foreach ($p in $Doc.Paragraphs) {
+    if ($sw.ElapsedMilliseconds -gt 8000) { return }
+    $range = $p.Range
+    $pos = [int]$range.Start
+    $end = [int]$range.End
+    $insideToc = $false
+    foreach ($r in $ranges) {
+      if ($pos -lt $r.End -and $end -gt $r.Start) { $insideToc = $true; break }
+    }
+    if ($insideToc) { continue }
+    if ($range.Information(12)) { continue } # wdWithInTable
+    $title = Normalize-TocTitle ([string]$range.Text)
+    if ($keys.ContainsKey($title)) {
+      $keys[$title] = if ($null -eq $keys[$title]) { $pos } else { -1 }
+    }
+  }
+
+  $repairs = [System.Collections.Generic.List[object]]::new()
+  foreach ($name in $entries.Keys) {
+    $rows = $entries[$name]
+    $title = $rows[0].Title
+    if ($null -eq $keys[$title] -or $keys[$title] -lt 0 -or ($rows | Where-Object { $_.Title -ne $title })) { continue }
+    try {
+      $pos = [int]$keys[$title]
+      $null = $Doc.Bookmarks.Add($name, $Doc.Range($pos, $pos))
+      $repairs.Add([PSCustomObject]@{ Name = $name; Level = $rows[0].Level })
+    } catch {}
+  }
+  if ($repairs.Count -eq 0) { return }
+  $Doc.Repaginate()
+  # Word resolves PAGEREF when exporting after pagination. Calling Update()
+  # on a nested Word field can rebuild (and empty) the entire TOC.
+  return $repairs
+}
+
+function Get-WordHeadingAnchors {
+  param($Doc, $TocRepairs)
   $swA = [System.Diagnostics.Stopwatch]::StartNew()
   $raw = New-Object System.Collections.ArrayList
   $seenPos = @{}
@@ -282,6 +364,15 @@ function Get-WordHeadingAnchors {
         }
       }
     } catch {}
+  }
+
+  if ($raw.Count -eq 0) {
+    foreach ($repair in $TocRepairs) {
+      try {
+        $target = $Doc.Bookmarks.Item($repair.Name).Range.Paragraphs.Item(1).Range
+        if (-not (& $addAnchor $target ([int]$repair.Level))) { break }
+      } catch {}
+    }
   }
 
   $swA.Stop()
@@ -418,6 +509,11 @@ function Invoke-OfficeComExport {
 
     $swExp = [System.Diagnostics.Stopwatch]::StartNew()
     if ($Kind -eq 1) {
+      $tocRepairs = @()
+      if ([IO.Path]::GetExtension($SrcPath).ToLowerInvariant() -in @('.doc', '.docx')) {
+        # Opened read-only above; the temporary repairs are never saved back.
+        try { $tocRepairs = @(Repair-WordTocPageRefs -Doc $doc) } catch {}
+      }
       [int]$itemVal = if ($WithMarkup) { 7 } else { 0 }
       $desiredTag = if ($WithMarkup) { 'print_markup' } else { 'print_fast' }
       try {
@@ -446,7 +542,7 @@ function Invoke-OfficeComExport {
 
     if ($Kind -eq 1) {
       try {
-        $script:DocAnchors = Get-WordHeadingAnchors -Doc $doc
+        $script:DocAnchors = Get-WordHeadingAnchors -Doc $doc -TocRepairs $tocRepairs
       } catch {
         $script:DocAnchors = @()
       }
@@ -595,6 +691,49 @@ function Invoke-PowerPointComExport {
   Wait-ComProcessesExit -SpawnedPids $spawnedPids
 }
 
+function Stop-PrivateProcessTree {
+  param([System.Diagnostics.Process]$Process)
+  if (-not $Process.HasExited) {
+    try { $null = & "$env:SystemRoot\System32\taskkill.exe" /PID $Process.Id /T /F 2>$null } catch {}
+    $null = $Process.WaitForExit(3000)
+  }
+}
+
+function Invoke-LibreOfficeTocExport {
+  param($Soffice, $Source, $TempDir, $ProfileUri, $Destination)
+  $program = Split-Path -Parent $Soffice
+  $python = Join-Path $program 'python.exe'
+  $helper = Join-Path $PSScriptRoot 'lo_toc_export.py'
+  if (-not ((Test-Path -LiteralPath $python) -and (Test-Path -LiteralPath (Join-Path $program 'pyuno.pyd')) -and
+      (Test-Path -LiteralPath $helper))) { return $false }
+  $pdf = Join-Path $TempDir 'uno.pdf'
+  $anchorFile = Join-Path $TempDir 'anchors.json'
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $python
+  $items = @('-I', $helper, $Soffice, $Source, $pdf, $ProfileUri, $anchorFile)
+  $psi.Arguments = (($items | ForEach-Object { Format-WinProcessArg $_ }) -join ' ')
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $p = [Diagnostics.Process]::Start($psi)
+  try {
+    # Report only this isolated child tree; cancellation must never kill a user's LO.
+    Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true; owned_com_pid = $p.Id })
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit(45000) -or $p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $pdf)) { return $false }
+    $docMeta = [IO.File]::ReadAllText($anchorFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    Atomic-MoveFile -TempPath $pdf -DestPath $Destination
+    $script:DocAnchors = @($docMeta.anchors)
+    return $true
+  } finally {
+    Stop-PrivateProcessTree -Process $p
+    $p.Dispose()
+    if (Test-Path -LiteralPath $pdf) { Remove-Item -LiteralPath $pdf -Force -ErrorAction SilentlyContinue }
+  }
+}
+
 function Convert-Document {
   param(
     [string]$SrcPath,
@@ -710,6 +849,16 @@ function Convert-Document {
           $null = New-Item -ItemType Directory -Path $loProfileDir -Force
           try {
             $loProfileUri = ([System.Uri]$loProfileDir).AbsoluteUri
+            if ($Kind -eq 1 -and $srcExt -in @('.doc', '.docx')) {
+              $swUno = [Diagnostics.Stopwatch]::StartNew()
+              try {
+                if (Invoke-LibreOfficeTocExport -Soffice $soffice -Source $SrcPath -TempDir $tmpOutDir -ProfileUri $loProfileUri -Destination $DestPath) {
+                  $script:ExportMs = [Math]::Round($swUno.Elapsed.TotalMilliseconds, 1)
+                  $script:ExportModeTag = 'libreoffice_uno'
+                  return 'libreoffice'
+                }
+              } catch {}
+            }
             $argItems = @(
               '--headless',
               '--norestore',
@@ -731,10 +880,12 @@ function Convert-Document {
             $p = New-Object System.Diagnostics.Process
             $p.StartInfo = $psi
             $null = $p.Start()
+            Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'exporting_pdf'; indeterminate = $true; owned_com_pid = $p.Id })
             $outTask = $p.StandardOutput.ReadToEndAsync()
             $errTask = $p.StandardError.ReadToEndAsync()
             if (-not $p.WaitForExit(120000)) {
-              try { $p.Kill() } catch {}
+              Stop-PrivateProcessTree -Process $p
+              $p.Dispose()
               $swExp.Stop()
               $script:BackendErrors += 'LibreOffice timed out after 120s'
             } else {
