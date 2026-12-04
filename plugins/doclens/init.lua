@@ -477,7 +477,7 @@ config.plugins.doclens.config_spec = {
   },
   {
     label = "Warm Private Word Runtime / 预热私有 Word 进程",
-    description = "Start an isolated Word runtime after the active Reading tab draws. / 活动阅读标签首屏绘制后启动隔离的 Word 进程。",
+    description = "Start isolated Word alongside active Reading and retain it for Exact Layout. / 活动阅读标签加载时并行启动隔离 Word，供准确格式复用。",
     path = "warm_word_runtime",
     type = "toggle",
     default = true,

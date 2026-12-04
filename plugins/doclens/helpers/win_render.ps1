@@ -16,6 +16,7 @@ param(
   [switch]$LibraryOnly
 )
 
+$script:WordConverterEntry = [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -565,59 +566,14 @@ function Assert-ExportNotCancelled {
 # the cover) keep repair-before-preview. Page numbers saved in XML are stale.
 function Test-WordDetachedCover {
   param([string]$Path)
-  $zip = $null
   try {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
-    $parts = @{}
-    foreach ($name in '_rels/.rels','word/document.xml') {
-      $entry = @($zip.Entries | Where-Object FullName -IEQ $name)
-      if ($entry.Count -ne 1 -or $entry[0].FullName -cne $name -or $entry[0].Length -gt 16MB) { return $false }
-      $stream = $entry[0].Open()
-      try {
-        $settings = [Xml.XmlReaderSettings]::new()
-        $settings.DtdProcessing = 'Prohibit'
-        $settings.XmlResolver = $null
-        $settings.MaxCharactersInDocument = 16MB
-        $reader = [Xml.XmlReader]::Create($stream, $settings)
-        try {
-          $xml = [Xml.XmlDocument]::new()
-          $xml.XmlResolver = $null
-          $xml.Load($reader)
-          $parts[$name] = $xml
-        } finally { $reader.Dispose() }
-      } finally { $stream.Dispose() }
+    if (!('DocLensWordCover' -as [type])) {
+      if (!$job.runtime_cache_dir) { return $false }
+      . (Join-Path $PSScriptRoot 'word_runtime_cache.ps1')
+      $null = Import-DocLensWordRuntime -Source (Join-Path $PSScriptRoot 'word_runtime.cs') -CacheDir $job.runtime_cache_dir
     }
-    $rel = @($parts['_rels/.rels'].DocumentElement.ChildNodes | Where-Object {
-      $_.LocalName -eq 'Relationship' -and $_.GetAttribute('Type') -like '*/officeDocument'
-    })
-    if ($rel.Count -ne 1 -or $rel[0].GetAttribute('Target') -cnotin 'word/document.xml','/word/document.xml' -or
-        $rel[0].GetAttribute('TargetMode') -notin '', 'Internal') { return $false }
-    $docXml = $parts['word/document.xml']
-    $ns = [Xml.XmlNamespaceManager]::new($docXml.NameTable)
-    $w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
-    $ns.AddNamespace('w',$w)
-    $body = $docXml.SelectSingleNode('/w:document/w:body',$ns)
-    if (!$body) { return $false }
-    foreach ($node in $body.ChildNodes) {
-      if ($node.NodeType -ne [Xml.XmlNodeType]::Element) { continue }
-      if ($node.NamespaceURI -ne $w -or $node.LocalName -notin 'p','tbl') { return $false }
-      # Check the actual field delimiters, not a literal TOC string which may
-      # be split across runs. Also reject imported content and revision markup.
-      if ($node.SelectSingleNode('.//*[local-name()="AlternateContent"] | .//w:fldChar | .//w:instrText | .//w:fldSimple | .//w:altChunk | .//w:subDoc | .//w:dataBinding | .//w:ins | .//w:del | .//w:moveFrom | .//w:moveTo | .//w:pPrChange | .//w:footnoteReference | .//w:endnoteReference | .//w:commentReference',$ns)) {
-        return $false
-      }
-      $section = $node.SelectSingleNode('w:pPr/w:sectPr',$ns)
-      if ($section) {
-        if ($section.SelectSingleNode('w:headerReference | w:footerReference | w:sectPrChange',$ns)) { return $false }
-        $type = $section.SelectSingleNode('w:type',$ns)
-        return (!$type -or $type.GetAttribute('val',$w) -ceq 'nextPage')
-      }
-      if ($node.SelectSingleNode('.//w:sectPr',$ns)) { return $false }
-    }
+    return [DocLensWordCover]::IsDetached($Path)
   } catch { return $false }
-  finally { if ($zip) { $zip.Dispose() } }
-  return $false
 }
 
 function Get-WordSliceFocus {
@@ -872,6 +828,11 @@ function Wait-ComProcessesExit {
   }
 }
 
+function New-DocLensWordMutex {
+  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  return [Threading.Mutex]::new($false, "Local\Pragtical.DocLens.Word.$sid")
+}
+
 function Invoke-OfficeComExport {
   param(
     [string]$ProgId,
@@ -880,7 +841,8 @@ function Invoke-OfficeComExport {
     [int]$Kind, # 1 = PDF, 2 = DOCX
     [bool]$WithMarkup = $false,
     $PrivateApp = $null,
-    [int]$PrivatePid = 0
+    [int]$PrivatePid = 0,
+    $PrivateStartup = $null
   )
   $script:DocAnchors = @()
   $script:AnchorsMs = 0.0
@@ -893,6 +855,8 @@ function Invoke-OfficeComExport {
   $docs = $null
   $doc = $null
   $spawnedPids = @()
+  $wordLease = $null
+  $wordLocked = $false
 
   [string]$destDir = Split-Path -Parent $DestPath
   if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
@@ -907,9 +871,20 @@ function Invoke-OfficeComExport {
       $app = $PrivateApp
       $ownedPid = $PrivatePid
     } else {
+      if ($ProgId -eq 'Word.Application') {
+        $wordLease = New-DocLensWordMutex
+        try { $wordLocked = $wordLease.WaitOne(0) } catch [Threading.AbandonedMutexException] { $wordLocked = $true }
+        if (!$wordLocked) { throw 'A DocLens Word runtime is already active in this user session' }
+        $beforePids = Get-ComProcessSnapshot -ProcessNames $procNames
+      }
       $t = [Type]::GetTypeFromProgID($ProgId)
       if ($null -eq $t) { throw "ProgID not registered: $ProgId" }
+      if ($job.profile) {
+        $activate = @{ ps_entry=$script:WordConverterEntry; bind_start=(Get-WordProfileClock) }
+        $wallAtActivation = [DateTime]::UtcNow
+      }
       $app = [Activator]::CreateInstance($t)
+      if ($activate) { $activate.bind_end = Get-WordProfileClock }
       $afterPids = Get-ComProcessSnapshot -ProcessNames $procNames
       $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
       $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
@@ -918,13 +893,23 @@ function Invoke-OfficeComExport {
         $spawnedPids = @()
         throw 'Could not verify a private Office automation instance'
       }
+      if ($activate) {
+        try {
+          $offset = ((Get-Process -Id $ownedPid).StartTime.ToUniversalTime() - $wallAtActivation).TotalMilliseconds
+          if ($offset -ge -2 -and $offset -le $activate.bind_end - $activate.bind_start + 2) {
+            $activate.spawn_end = $activate.bind_start + [long][Math]::Max(0, $offset)
+          }
+        } catch {}
+      }
       $app.Visible = $false
       $app.DisplayAlerts = 0
       try { $app.ScreenUpdating = $false } catch {}
     }
     Assert-ExportNotCancelled
     Enforce-MacroSecurity -App $app -ProgId $ProgId
-    $profile = if ($job.profile) { @{ t1=(Get-WordProfileClock); warm=($null -ne $PrivateApp) } }
+    $profile = if ($job.profile) {
+      @{ t1=(Get-WordProfileClock); warm=($null -ne $PrivateApp); startup=$(if ($PrivateStartup) { $PrivateStartup } else { $activate }) }
+    }
 
     Emit-Event ([PSCustomObject]@{
       event = 'stage'
@@ -952,11 +937,17 @@ function Invoke-OfficeComExport {
       [int]$itemVal = if ($WithMarkup) { 7 } else { 0 }
       $desiredTag = if ($WithMarkup) { 'print_markup' } else { 'print_fast' }
       $cover = $false
-      if ($canSlice -and !$WithMarkup -and $ext -eq '.docx' -and (Get-WordSliceFocus).home -eq $true -and
-          (Test-WordDetachedCover -Path $SrcPath)) {
-        # SectionStart 2 is a physical next-page boundary; it does not need
-        # Word pagination or rely on cached/printed page numbers.
-        try { $cover = $doc.Sections.Count -gt 1 -and [int]$doc.Sections.Item(2).PageSetup.SectionStart -eq 2 } catch {}
+      if ($canSlice -and !$WithMarkup -and $ext -eq '.docx' -and (Get-WordSliceFocus).home -eq $true) {
+        if ($profile) { $xmlClock = [Diagnostics.Stopwatch]::StartNew() }
+        $proven = Test-WordDetachedCover -Path $SrcPath
+        if ($profile) { $profile.cover_xml_ms = [Math]::Round($xmlClock.Elapsed.TotalMilliseconds, 1) }
+        if ($proven) {
+          if ($profile) { $comClock = [Diagnostics.Stopwatch]::StartNew() }
+          # SectionStart 2 is a physical next-page boundary. Keep the Word
+          # check even if the OOXML prefix by itself looks like a cover.
+          try { $cover = $doc.Sections.Count -gt 1 -and [int]$doc.Sections.Item(2).PageSetup.SectionStart -eq 2 } catch {}
+          if ($profile) { $profile.cover_com_ms = [Math]::Round($comClock.Elapsed.TotalMilliseconds, 1) }
+        }
       }
       Assert-ExportNotCancelled
       if ($cover -and (Publish-WordPreviewSlice -Doc $doc -TocRepairs $tocRepairs -Item $itemVal -DetachedCover $true -Profile $profile)) {
@@ -1051,12 +1042,16 @@ function Invoke-OfficeComExport {
     [GC]::WaitForPendingFinalizers()
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
-    if (Test-Path -LiteralPath $tmpDest) {
-      Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+    try {
+      if (Test-Path -LiteralPath $tmpDest) {
+        Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+      }
+      Wait-ComProcessesExit -SpawnedPids $spawnedPids
+    } finally {
+      if ($wordLocked) { $wordLease.ReleaseMutex() }
+      if ($wordLease) { $wordLease.Dispose() }
     }
   }
-
-  Wait-ComProcessesExit -SpawnedPids $spawnedPids
 }
 
 function Invoke-PowerPointComExport {

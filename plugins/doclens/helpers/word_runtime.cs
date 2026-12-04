@@ -1,8 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Xml;
 using Microsoft.Win32.SafeHandles;
 
 // No ROT/active-object lookup. Bind only to a window of the exact process we started.
@@ -116,6 +120,120 @@ public sealed class DocLensWordRuntime : IDisposable {
         if (Process != null) {
             try { Process.WaitForExit(2000); }
             finally { Process.Dispose(); Process = null; }
+        }
+    }
+}
+
+// Prove only a detached prefix. The caller separately verifies the physical
+// boundary in Word, and must use the repaired preview for an unproven prefix.
+public static class DocLensWordCover {
+    private const int MaxPart = 16 * 1024 * 1024;
+    private const string Word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    private const string Package = "http://schemas.openxmlformats.org/package/2006/relationships";
+    private const string OfficeRel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+    private static readonly HashSet<string> Unsafe = new HashSet<string>(StringComparer.Ordinal) {
+        "fldChar", "instrText", "delInstrText", "fldSimple", "altChunk", "subDoc", "dataBinding",
+        "ins", "del", "delText", "moveFrom", "moveTo", "moveFromRangeStart", "moveFromRangeEnd",
+        "moveToRangeStart", "moveToRangeEnd", "cellIns", "cellDel", "cellMerge", "conflictIns", "conflictDel",
+        "footnoteReference", "endnoteReference", "commentReference", "commentRangeStart", "commentRangeEnd",
+        "annotationRef", "headerReference", "footerReference"
+    };
+
+    private static ZipArchiveEntry UniquePart(ZipArchive zip, string name) {
+        ZipArchiveEntry match = null;
+        foreach (var entry in zip.Entries) {
+            if (!String.Equals(entry.FullName, name, StringComparison.OrdinalIgnoreCase)) continue;
+            if (match != null || entry.FullName != name || entry.Length > MaxPart) return null;
+            match = entry;
+        }
+        return match;
+    }
+
+    private static bool HasMainRelationship(XmlReader reader) {
+        if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "Relationships" || reader.NamespaceURI != Package)
+            return false;
+        bool found = false;
+        while (reader.Read()) {
+            if (reader.NodeType != XmlNodeType.Element) continue;
+            if (reader.Depth != 1 || reader.LocalName != "Relationship" || reader.NamespaceURI != Package) return false;
+            var type = reader.GetAttribute("Type");
+            if (type == null || !type.EndsWith("/officeDocument", StringComparison.OrdinalIgnoreCase)) continue;
+            var target = reader.GetAttribute("Target");
+            var mode = reader.GetAttribute("TargetMode");
+            if (found || type != OfficeRel || (target != "word/document.xml" && target != "/word/document.xml") ||
+                    (!String.IsNullOrEmpty(mode) && mode != "Internal")) return false;
+            found = true;
+        }
+        return found;
+    }
+
+    private static bool HasDetachedPrefix(XmlReader reader) {
+        if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "document" || reader.NamespaceURI != Word)
+            return false;
+        bool body = false, paragraph = false, props = false, propsSeen = false;
+        bool section = false, sectionOpen = false, typeSeen = false;
+        while (reader.Read()) {
+            int depth = reader.Depth;
+            if (reader.NodeType == XmlNodeType.EndElement) {
+                if (depth == 2 && body) {
+                    // The closing paragraph can still contain runs after its
+                    // pPr/sectPr: prove all of it, then never read the next one.
+                    if (section) return true;
+                    paragraph = props = propsSeen = false;
+                } else if (depth == 4 && reader.LocalName == "sectPr") sectionOpen = false;
+                else if (depth == 3) props = false;
+                else if (depth <= 1 && body) return false;
+                continue;
+            }
+            if (reader.NodeType != XmlNodeType.Element) continue;
+            var local = reader.LocalName;
+            bool word = reader.NamespaceURI == Word;
+            if (local == "AlternateContent" || Unsafe.Contains(local) || (word &&
+                    (local.EndsWith("Change", StringComparison.Ordinal) ||
+                     local.StartsWith("customXmlInsRange", StringComparison.Ordinal) ||
+                     local.StartsWith("customXmlDelRange", StringComparison.Ordinal) ||
+                     local.StartsWith("customXmlMove", StringComparison.Ordinal)))) return false;
+            if (depth == 1) {
+                if (word && local == "body" && !reader.IsEmptyElement) body = true;
+                else if (!word || local != "background") return false;
+            } else if (body && depth == 2) {
+                if (!word || (local != "p" && local != "tbl")) return false;
+                paragraph = local == "p" && !reader.IsEmptyElement;
+            } else if (body && word) {
+                if (depth == 3 && paragraph && local == "pPr") {
+                    if (propsSeen) return false;
+                    propsSeen = true;
+                    props = !reader.IsEmptyElement;
+                } else if (local == "sectPr") {
+                    if (depth != 4 || !props || section) return false;
+                    section = true;
+                    sectionOpen = !reader.IsEmptyElement;
+                } else if (sectionOpen && local == "type") {
+                    if (depth != 5 || typeSeen || reader.GetAttribute("val", Word) != "nextPage") return false;
+                    typeSeen = true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static bool IsDetached(string path) {
+        var settings = new XmlReaderSettings {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = MaxPart,
+            IgnoreWhitespace = true
+        };
+        using (var zip = ZipFile.OpenRead(path)) {
+            var rel = UniquePart(zip, "_rels/.rels");
+            var document = UniquePart(zip, "word/document.xml");
+            if (rel == null || document == null) return false;
+            using (var stream = rel.Open())
+            using (var reader = XmlReader.Create(stream, settings)) {
+                if (!HasMainRelationship(reader)) return false;
+            }
+            using (var stream = document.Open())
+            using (var reader = XmlReader.Create(stream, settings)) return HasDetachedPrefix(reader);
         }
     }
 }

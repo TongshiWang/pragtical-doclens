@@ -657,6 +657,8 @@ function backend.shutdown_worker()
 end
 
 function backend.get_word_worker_stats() return word_worker.stats() end
+function backend.word_runtime_supports(path, pref) return word_worker.supports(path, pref) end
+function backend.retire_idle_word_runtime() return word_worker.retire_idle() end
 
 function backend.warm_word_runtime(path, pref)
   if not word_worker.supports(path, pref) then return false end
@@ -1559,7 +1561,7 @@ function backend.prepare_pdf(path, opts, callback)
     local job = background_pdf
     job.joined, job.finish = true, callback
     job.options.on_progress, job.options.on_preview = opts.on_progress, opts.on_preview
-    job.options.focus = opts.focus
+    job.options.focus, job.options.preview_scale = opts.focus, opts.preview_scale
     if job.focus_file and opts.focus then write_json_atomic(job.focus_file, opts.focus) end
     if job.replay_preview then job.replay_preview() end
     if opts.on_progress then
@@ -1702,9 +1704,9 @@ function backend.prepare_pdf(path, opts, callback)
                 or from < 1 or to < from or to > from + 1 or to > count
                 or target < from or target > to then return end
             forward_progress(ev)
-            enqueue_worker_request({cmd = "inspect_pdf", pdf_path = slice}, {
-              priority = "high", timeout_ms = opts.timeout_ms,
-            }, handle, function(r)
+            local local_page = target - from + 1
+            local request_opts = { priority = "high", timeout_ms = opts.timeout_ms }
+            local function publish_preview(r, combined)
               if finalized or full_reported or handle.cancelled or not (r and r.ok)
                   or type(r.page_sizes) ~= "table" or #r.page_sizes ~= to - from + 1 then return end
               if ev.home == true and from == 1 and to == 1 and ev.backend == "word" and home_pdf then
@@ -1717,8 +1719,33 @@ function backend.prepare_pdf(path, opts, callback)
               opts.on_preview({backend = ev.backend, pdf_path = slice, page_sizes = sizes,
                 page_count = count, slice_from = from, slice_to = to, provisional = ev.provisional == true,
                 drawn = acknowledge_draw,
-                target_page = target, target_y_ratio = tonumber(ev.target_y_ratio) or 0})
-            end)
+                target_page = target, target_y_ratio = tonumber(ev.target_y_ratio) or 0,
+                combined_preview = combined == true,
+                preview_profile = opts.profile and {
+                  worker = r.profile, load_ms = r.load_ms, inspect_ms = r.inspect_ms, render_ms = r.render_ms,
+                } or nil})
+            end
+            local function inspect_only()
+              enqueue_worker_request({cmd = "inspect_pdf", pdf_path = slice}, request_opts, handle, function(r)
+                publish_preview(r, false)
+              end)
+            end
+            if opts.preview_scale then
+              enqueue_worker_request({cmd = "inspect_and_render", pdf_path = slice, pages_dir = slice .. ".pages",
+                pages = {local_page}, expected_page_count = to - from + 1, scale = opts.preview_scale},
+                request_opts, handle, function(r)
+                  if finalized or full_reported or handle.cancelled then return end
+                  local page = r and type(r.pages) == "table" and r.pages[1]
+                  if r and r.ok and page and tonumber(page.page) == local_page
+                      and type(r.page_sizes) == "table" and #r.page_sizes == to - from + 1 then
+                    publish_preview(r, true)
+                  else
+                    inspect_only()
+                  end
+                end)
+            else
+              inspect_only()
+            end
           elseif ev.stage == "pdf_published" then
             if not opts.on_preview then
               if preload then preload.published = ev end
@@ -1764,12 +1791,19 @@ function backend.prepare_pdf(path, opts, callback)
           focus_y_ratio = focus.focus_y_ratio,
           focus_file = focus_file,
           cancel_file = cancel_file,
+          runtime_cache_dir = CACHE_ROOT,
         }
         local export_opts = {job_dir = doc_cache, timeout_ms = opts.timeout_ms, on_progress = progress}
         local ok_call, r_res, r_err = pcall(function()
           if opts.word_runtime ~= false and word_worker.supports(path, pref) then
-            local r, e = word_worker.run(export_job, export_opts, handle)
-            if (r and r.ok) or handle.cancelled then return r, e end
+            -- The foreground request owns the office queue slot. A cold exact
+            -- request can now start the isolated worker and reuse it later;
+            -- speculative Reading PDF export must never start Word itself.
+            if not preload and not word_worker.stats().running then
+              word_worker.warm(CACHE_ROOT .. PATHSEP .. next_id("word_stop"))
+            end
+            local r, e, leased = word_worker.run(export_job, export_opts, handle)
+            if (r and r.ok) or handle.cancelled or leased then return r, e end
             if e and opts.profile then forward_progress({stage="word_runtime_fallback", error=e}) end
             handle.owned_com_pid = nil
           end
@@ -2286,11 +2320,19 @@ local function convert_office_intermediate(path, opts, spec, callback)
         backend = opts.backend or "auto",
       }
       job[spec.win_out_key] = out_file
-      local ok_call, res, err = pcall(run_win_helper, job, {
-        job_dir = doc_cache,
-        timeout_ms = opts.timeout_ms,
-        on_progress = opts.on_progress,
-      }, handle)
+      local run_opts = {job_dir = doc_cache, timeout_ms = opts.timeout_ms, on_progress = opts.on_progress}
+      local ok_call, res, err = pcall(function()
+        if spec.win_action == "doc_to_docx" and word_worker.stats().running and word_worker.supports(path, job.backend) then
+          common.mkdirp(doc_cache)
+          job.cancel_file = doc_cache .. PATHSEP .. handle.id .. ".cancel"
+          handle.cancel_file = job.cancel_file
+          local result, message, leased = word_worker.run(job, run_opts, handle)
+          if (result and result.ok) or leased or handle.cancelled then return result, message end
+          handle.owned_com_pid = nil
+        end
+        return run_win_helper(job, run_opts, handle)
+      end)
+      if job.cancel_file then os.remove(job.cancel_file); handle.cancel_file = nil end
       release_office_slot(handle)
       if handle.cancelled then return end
       if ok_call and res and res.ok then

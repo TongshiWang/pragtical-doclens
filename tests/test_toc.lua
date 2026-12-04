@@ -17,7 +17,18 @@ if check_stale then
   assert(f:write(json.encode(old))); f:close()
 end
 local completed, exit_code, exported = false, 1, nil
-backend.prepare_pdf(path, { backend = engine, force = not check_stale }, function(meta, err)
+local options = { backend = engine, force = not check_stale }
+local repaired_preview = false
+if os.getenv("DOCLENS_TOC_FIRST") == "1" and engine == "word" then
+  options.focus = {home=true}
+  options.on_preview = function(meta)
+    if meta.slice_from then
+      repaired_preview = meta.slice_from == 1 and meta.target_page == 1 and not meta.provisional
+      if meta.drawn then meta.drawn() end
+    end
+  end
+end
+backend.prepare_pdf(path, options, function(meta, err)
   if not meta then io.stderr:write(tostring(err), "\n")
   elseif meta.backend ~= engine then io.stderr:write("unexpected backend: ", tostring(meta.backend), "\n")
   elseif check_stale and (meta.cache_hit or meta.schema_version ~= 3) then io.stderr:write("v2 cache was reused\n")
@@ -70,7 +81,9 @@ if exported and os.getenv("DOCLENS_TOC_CHECK_SCROLL") == "1" then
   print(("PASS %s cross-mode round trip using %d real title anchors"):format(engine, #pairs - 2))
 end
 if exported then
+  if repaired_preview then exported.tested_repaired_preview = true end
   local f = assert(io.open(assert(os.getenv("DOCLENS_TOC_RESULT")), "wb"))
   assert(f:write(json.encode(exported))); f:close()
 end
+backend.shutdown_worker()
 os.exit(exit_code)

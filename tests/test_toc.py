@@ -41,11 +41,12 @@ def sample_titles(path):
     return titles
 
 
-def export(portable, path, engine, result, *, stale=False, scroll=False):
-    env = dict(os.environ, DOCLENS_TEST_USERDIR=str(portable / 'user'),
+def export(portable, path, engine, result, *, stale=False, scroll=False, toc_first=False):
+    env = dict(os.environ, PRAGTICAL_USERDIR=str(portable / 'user'), DOCLENS_TEST_USERDIR=str(portable / 'user'),
                DOCLENS_TOC_INPUT=str(path), DOCLENS_TOC_ENGINE=engine,
                DOCLENS_TOC_RESULT=str(result), DOCLENS_TOC_STALE='1' if stale else '0',
-               DOCLENS_TOC_CHECK_SCROLL='1' if scroll else '0')
+               DOCLENS_TOC_CHECK_SCROLL='1' if scroll else '0',
+               DOCLENS_TOC_FIRST='1' if toc_first else '0')
     result.unlink(missing_ok=True)
     subprocess.run([str(portable / 'pragtical.com'), 'run', str(Path(__file__).with_suffix('.lua'))],
                    env=env, cwd=portable, check=True, timeout=170)
@@ -61,23 +62,23 @@ def get_pages(meta):
     return pages
 
 
-def verify_sample(meta, titles):
+def verify_sample(meta, titles, toc_index=1):
     pages = get_pages(meta)
-    broken = sum(len(ERROR.findall(line)) for line in pages[1])
-    assert not broken, f'page 2 contains {broken} broken TOC references'
+    broken = sum(len(ERROR.findall(line)) for line in pages[toc_index])
+    assert not broken, f'page {toc_index + 1} contains {broken} broken TOC references'
     toc, toc_end = {}, 0
-    for i, line in enumerate(pages[1]):
+    for i, line in enumerate(pages[toc_index]):
         row = re.match(r'(.+?)\.{2,}\s*(\d+)\s*$', line)
         if row and norm(row[1]) in titles:
             title = norm(row[1]); assert title not in toc
             toc[title] = int(row[2]); toc_end = i + 1
     assert list(toc) == titles, f'expected all TOC titles in order, got {len(toc)}'
     physical, printed = {}, {}
-    for i, lines in enumerate(pages[1:], 2):
+    for i, lines in enumerate(pages[toc_index:], toc_index + 1):
         # The sample has a numeric running page label. Some headings are already
         # on page 2, *after* the TOC; ignore only the TOC region, not the whole page.
         label = next((int(s) for s in lines if s.strip().isdigit()), None)
-        for line in lines[toc_end if i == 2 else 0:]:
+        for line in lines[toc_end if i == toc_index + 1 else 0:]:
             title = norm(line)
             if title in titles:
                 assert title not in physical, (title, i)
@@ -89,6 +90,18 @@ def verify_sample(meta, titles):
     assert all(t in anchors and anchors[t]['page'] == physical[t] and 0 <= anchors[t]['y_ratio'] <= 1
                for t in titles), f'bad anchors ({len(anchors)})'
     return len(toc), len(anchors), len(pages)
+
+
+def remove_sample_cover(source, destination):
+    """Remove the first physical section without rewriting OOXML names/prefixes."""
+    with ZipFile(source) as old, ZipFile(destination, 'w') as new:
+        doc = old.read('word/document.xml')
+        body = re.search(rb'<w:body(?:\s[^>]*)?>', doc)
+        cover = re.search(rb'</w:sectPr>\s*</w:pPr>\s*</w:p>', doc[body.end():]) if body else None
+        assert body and cover, 'expected section-ending cover paragraph'
+        doc = doc[:body.end()] + doc[body.end() + cover.end():]
+        for member in old.infolist():
+            new.writestr(member, doc if member.filename == 'word/document.xml' else old.read(member))
 
 
 def make_standard(path, soffice):
@@ -176,6 +189,16 @@ def main():
                 if engine == 'word':
                     verify_sample(export(portable, path, engine, Path(tmp) / 'v3.json', stale=True), titles)
                     print('PASS v2 cache rejected, v3 regenerated without force', flush=True)
+                first = Path(tmp) / f'{engine}-toc-first.docx'
+                remove_sample_cover(source, first)
+                before = first.read_bytes()
+                first_meta = export(portable, first, engine, Path(tmp) / 'first.json', toc_first=True)
+                rows, anchors, pages = verify_sample(first_meta, titles, toc_index=0)
+                assert (rows, anchors, pages) == (26, 26, 18), (rows, anchors, pages)
+                assert first.read_bytes() == before
+                if engine == 'word':
+                    assert first_meta.get('tested_repaired_preview'), 'TOC-first must not use the detached-cover preview'
+                print(f'PASS {engine}: TOC-first sample, 0 undefined bookmarks, 26/26 anchors, 18 pages', flush=True)
                 for ext in ('docx', 'doc'):
                     path = Path(tmp) / f'standard.{ext}'
                     before = path.read_bytes()

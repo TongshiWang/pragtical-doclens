@@ -27,11 +27,31 @@ local global_evicted_since_gc = 0
 local global_canvas_evictions = 0
 local global_budget_override_bytes = nil
 
+local word_tab_epoch = 0
+local function is_word_tab(view)
+  return exact_backend.word_runtime_supports(view.path, view:get_config().exact_backend or "auto")
+end
+
+local function arm_word_release()
+  word_tab_epoch = word_tab_epoch + 1
+  local epoch = word_tab_epoch
+  for _, v in ipairs(active_views) do if is_word_tab(v) then return end end
+  core.add_thread(function()
+    coroutine.yield(4)
+    while epoch == word_tab_epoch do
+      for _, v in ipairs(active_views) do if is_word_tab(v) then return end end
+      if exact_backend.retire_idle_word_runtime() then return end
+      coroutine.yield(.2)
+    end
+  end)
+end
+
 local function register_active_view(view)
   for _, v in ipairs(active_views) do
     if v == view then return end
   end
   active_views[#active_views + 1] = view
+  if is_word_tab(view) then word_tab_epoch = word_tab_epoch + 1 end
 end
 
 local function unregister_active_view(view)
@@ -356,6 +376,7 @@ function DocLensView:dispose()
   self:cancel_active_tasks()
   self:release_all_canvases()
   unregister_active_view(self)
+  if is_word_tab(self) then arm_word_release() end
   exact_backend.release_cache_dir(self.path)
   if self.exact_pdf_path and not self._exact_slice_only then
     local still_used = false
@@ -1794,7 +1815,8 @@ function DocLensView:show_exact_slice(meta, render_scale)
 
   local local_page = meta.target_page - meta.slice_from + 1
   local gen = self.load_generation
-  self.active_render_handle = exact_backend.render_pages(meta.pdf_path, self.path, {
+  local finished = false
+  local render = exact_backend.render_pages(meta.pdf_path, self.path, {
     pages = {local_page}, scale = render_scale, preview_slice = true, priority = "high",
     on_page = function(ev)
       if self.load_generation == gen and self._exact_slice_only == meta then
@@ -1803,8 +1825,10 @@ function DocLensView:show_exact_slice(meta, render_scale)
       end
     end,
   }, function()
+    finished = true
     if self.load_generation == gen and self._exact_slice_only == meta then self.active_render_handle = nil end
   end)
+  if not finished then self.active_render_handle = render end
   core.redraw = true
 end
 
@@ -1967,6 +1991,7 @@ function DocLensView:load_exact_mode(force)
     include_markup = self.show_revisions == true,
     word_runtime = cfg.warm_word_runtime ~= false,
     focus = not self._restored_scroll_y and export_focus(self.pending_scroll_sync) or nil,
+    preview_scale = render_scale,
     on_progress = function(ev)
       if self.load_generation ~= gen then return end
       if ev.stage then self.progress_stage = ev.stage end
@@ -2779,6 +2804,20 @@ function DocLensView:update()
     end
   end
 
+  if is_active and self.mode == "reading" and not self.deferred_load and not self.error_message
+      and cfg.enabled ~= false and cfg.warm_word_runtime ~= false and is_word_tab(self) then
+    local gen = self.load_generation
+    if self._word_warm_gen ~= gen and self._word_warm_pending ~= gen then
+      self._word_warm_pending = gen
+      core.add_thread(function()
+        if self._word_warm_pending == gen then self._word_warm_pending = nil end
+        if self._disposed or self.load_generation ~= gen or self.mode ~= "reading" or core.active_view ~= self then return end
+        local _, reason = exact_backend.warm_word_runtime(self.path, self:get_config().exact_backend or "auto")
+        if reason ~= "busy" then self._word_warm_gen = gen end
+      end)
+    end
+  end
+
   if self.mode == "reading" and self.md_view then
     self:sync_md_geometry()
     self.md_view:update()
@@ -2790,11 +2829,6 @@ function DocLensView:update()
         self:apply_scroll_ratio(self.pending_scroll_ratio)
       end
       if is_active and self._reading_drawn_gen == self.load_generation then
-        if self._word_warm_gen ~= self.load_generation and cfg.warm_word_runtime ~= false
-            and cfg.enabled ~= false and not self.is_presentation and not self.is_pdf then
-          local _, reason = exact_backend.warm_word_runtime(self.path, cfg.exact_backend or "auto")
-          if reason ~= "busy" then self._word_warm_gen = self.load_generation end
-        end
         self:schedule_exact_preload()
       end
     end

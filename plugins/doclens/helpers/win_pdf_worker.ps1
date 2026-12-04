@@ -1,3 +1,7 @@
+function Get-PdfProfileClock {
+  [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency)
+}
+$workerEntry = Get-PdfProfileClock
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -138,6 +142,20 @@ function Get-CachedPdfDocument {
   return @{ Doc = $pdfDoc; LoadMs = [Math]::Round($sw.Elapsed.TotalMilliseconds, 1); CacheHit = $false }
 }
 
+function Get-PdfPageSizes($Pdf, [int]$Count) {
+  for ($i = 0; $i -lt $Count; $i++) {
+    $page = $Pdf.GetPage([uint32]$i)
+    try {
+      $size = $page.Size
+      [PSCustomObject]@{
+        page = $i + 1
+        w = [Math]::Round([double]$size.Width, 2)
+        h = [Math]::Round([double]$size.Height, 2)
+      }
+    } finally { $page.Dispose() }
+  }
+}
+
 function Render-PdfPageToFile {
   param(
     $Page,
@@ -197,6 +215,7 @@ function Render-PdfPageToFile {
   Atomic-MoveFile -TempPath $tmpPath -DestPath $PngPath
 }
 
+$workerReady = Get-PdfProfileClock
 Emit-Event ([PSCustomObject]@{
   event = 'ready'
   worker_pid = $PID
@@ -228,20 +247,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       $totalPages = [int]$pdfDoc.PageCount
 
       $swInsp = [System.Diagnostics.Stopwatch]::StartNew()
-      $pageSizes = @()
-      for ($pi = 0; $pi -lt $totalPages; $pi++) {
-        $pg = $pdfDoc.GetPage([uint32]$pi)
-        try {
-          $sz = $pg.Size
-          $pageSizes += [PSCustomObject]@{
-            page = ($pi + 1)
-            w = [Math]::Round([double]$sz.Width, 2)
-            h = [Math]::Round([double]$sz.Height, 2)
-          }
-        } finally {
-          $pg.Dispose()
-        }
-      }
+      $pageSizes = @(Get-PdfPageSizes $pdfDoc $totalPages)
       $swInsp.Stop()
 
       Emit-Event ([PSCustomObject]@{
@@ -257,7 +263,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         worker_pid = $PID
       })
     }
-    elseif ($cmd -eq 'render_pages') {
+    elseif ($cmd -in 'render_pages','inspect_and_render') {
+      $combined = $cmd -eq 'inspect_and_render'
+      $received = if ($combined) { Get-PdfProfileClock }
       $pdfPath = [string]$req.pdf_path
       $pagesDir = [string]$req.pages_dir
       $scale = if ($req.scale) { [double]$req.scale } else { 1.5 }
@@ -272,6 +280,15 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       $pdfDoc = $loaded.Doc
       $totalPages = [int]$pdfDoc.PageCount
 
+      $pageSizes = $null
+      $inspectMs = 0
+      if ($combined) {
+        if ($totalPages -ne [int]$req.expected_page_count -or $totalPages -lt 1 -or $totalPages -gt 2 -or
+            $reqPages.Count -ne 1 -or $reqPages[0] -lt 1 -or $reqPages[0] -gt $totalPages) { throw 'Invalid preview slice' }
+        $inspect = [Diagnostics.Stopwatch]::StartNew()
+        $pageSizes = @(Get-PdfPageSizes $pdfDoc $totalPages)
+        $inspectMs = [Math]::Round($inspect.Elapsed.TotalMilliseconds, 1)
+      }
       $swR = [System.Diagnostics.Stopwatch]::StartNew()
       $outPages = @()
       foreach ($pnum in $reqPages) {
@@ -300,16 +317,18 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           }
           $outPages += $pObj
 
-          Emit-Event ([PSCustomObject]@{
-            id = $reqId
-            event = 'page'
-            page = $pnum
-            page_count = $totalPages
-            path = $pngPath
-            width = [int]$outW
-            height = [int]$outH
-            render_ms = [Math]::Round($swP.Elapsed.TotalMilliseconds, 1)
-          })
+          if (!$combined) {
+            Emit-Event ([PSCustomObject]@{
+              id = $reqId
+              event = 'page'
+              page = $pnum
+              page_count = $totalPages
+              path = $pngPath
+              width = [int]$outW
+              height = [int]$outH
+              render_ms = [Math]::Round($swP.Elapsed.TotalMilliseconds, 1)
+            })
+          }
         } finally {
           $page.Dispose()
         }
@@ -323,7 +342,10 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         pdf_path = $pdfPath
         page_count = $totalPages
         pages = $outPages
+        page_sizes = $pageSizes
+        inspect_ms = $inspectMs
         load_ms = $loaded.LoadMs
+        profile = $(if ($combined) { @{ entry=$workerEntry; ready=$workerReady; received=$received } })
         render_ms = [Math]::Round($swR.Elapsed.TotalMilliseconds, 1)
         worker_pid = $PID
       })

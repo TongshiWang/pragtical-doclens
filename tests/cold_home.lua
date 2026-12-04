@@ -39,28 +39,78 @@ local function run()
       assert(not deferred.error_message, deferred.error_message)
       return deferred.reading_ready and deferred._reading_drawn_gen == deferred.load_generation
     end, "draw after deferred tab activation")
-    wait_for(function() return backend.get_word_worker_stats().ready end, "first Word runtime", 20)
+    wait_for(function()
+      local word = backend.get_word_worker_stats()
+      assert(not word.last_start_error, word.last_start_error)
+      return word.ready
+    end, "first Word runtime", 20)
     local start, pid = system.get_time(), backend.get_word_worker_stats().owned_pid
+    local contender = assert(process.start({"powershell.exe", "-NoProfile", "-NonInteractive", "-STA",
+      "-ExecutionPolicy", "Bypass", "-File", USERDIR .. "/plugins/doclens/helpers/win_word_worker.ps1",
+      "-StopFile", USERDIR .. "/contender.stop", "-RuntimeCacheDir", USERDIR .. "/cache/doclens"},
+      {stdin=process.REDIRECT_PIPE, stdout=process.REDIRECT_PIPE, stderr=process.REDIRECT_DISCARD}))
+    local event = require("core.json").decode(assert(contender.stdout:read("line", {timeout=6, scan=.01})))
+    assert(event.event == "leased" and contender:wait(2000) == 0, "second worker bypassed the session lease")
+    log:write("LIFECYCLE session mutex rejected a competing helper\n")
     local other = View(path, {mode="reading"})
     node:add_view(other)
     wait_for(function() return other._reading_drawn_gen == other.load_generation end, "second Reading frame")
     assert(backend.get_word_worker_stats().owned_pid == pid and not backend.get_office_queue_stats().active)
-    wait_for(function() return not backend.get_word_worker_stats().running end, "idle eviction", 66)
-    assert(system.get_time() - start >= 57, "Word did not remain idle for its expected lease")
-    log:write(("LIFECYCLE same runtime PID, active-only warmup, idle exit %.1fs\n"):format(system.get_time()-start))
+    local converted, conversion_pid
+    backend.convert_doc_to_docx(path, {backend="word", force=true, on_progress=function(ev)
+      conversion_pid = ev.owned_com_pid or conversion_pid
+    end}, function(out, err) assert(out, err); converted = out end)
+    wait_for(function() return converted end, "legacy reading conversion")
+    assert(conversion_pid == pid, "Reading conversion started a second private Word")
+    log:write("LIFECYCLE Reading conversion reused the same private PID\n")
+    assert(core.root_view:close_view(deferred))
+    assert(core.root_view:close_view(other))
+    local closing = system.get_time()
+    wait_for(function() return system.get_time()-closing >= 1 end, "last-tab grace")
+    assert(backend.get_word_worker_stats().owned_pid == pid, "no last-tab grace")
+    local reopened = View(path, {mode="reading"})
+    node:add_view(reopened)
+    wait_for(function() return system.get_time()-closing >= 5 end, "reopen cancels eviction")
+    assert(backend.get_word_worker_stats().owned_pid == pid, "reopen changed private PID")
+    assert(core.root_view:close_view(reopened))
+    closing = system.get_time()
+    wait_for(function() return not backend.get_word_worker_stats().running end, "last-tab eviction", 9)
+    assert(system.get_time()-closing >= 3, "last-tab grace shorter than expected")
+    log:write(("LIFECYCLE last-tab exit %.1fs; grace and reopen retained same PID\n"):format(system.get_time()-closing))
     local fresh = View(path, {mode="reading"})
     node:add_view(fresh)
+    wait_for(function() return backend.get_word_worker_stats().ready end, "restart after last tab", 20)
+    start, pid = system.get_time(), backend.get_word_worker_stats().owned_pid
+    wait_for(function() return not backend.get_word_worker_stats().running end, "idle eviction", 66)
+    assert(system.get_time()-start >= 57, "Word did not remain idle for its expected lease")
+    log:write(("LIFECYCLE active-only prewarm, idle exit %.1fs\n"):format(system.get_time()-start))
+    local exit_view = View(path, {mode="reading"})
+    node:add_view(exit_view)
     wait_for(function() return backend.get_word_worker_stats().ready end, "restart after idle", 20)
     assert(backend.get_word_worker_stats().owned_pid ~= pid)
     return
   end
   local v, t0, t5, t6, marks, first_reading, draw_in_frame, read_in_frame, actual
+  local preview_profile, owned_word
   local prepare, render = backend.prepare_pdf, backend.render_pages
   backend.prepare_pdf = function(p, opts, cb)
     local progress = opts.on_progress
+    local preview = opts.on_preview
+    if variant == "S" then opts.preview_scale = nil end
+    if variant == "X" then opts.word_runtime = false end
+    if preview then
+      opts.on_preview = function(meta)
+        if meta.slice_from and not meta.cached_home then
+          preview_profile = meta.preview_profile
+          assert((variant ~= "S") == (meta.combined_preview == true), "wrong WinRT preview path")
+        end
+        return preview(meta)
+      end
+    end
     opts.profile = true
     opts.on_progress = function(ev)
       if ev.stage == "pdf_slice_published" and ev.profile then marks = ev.profile end
+      if ev.stage == "exporting_pdf" and ev.owned_com_pid then owned_word = ev.owned_com_pid end
       if ev.stage == "word_runtime_fallback" then log:write("WORD FALLBACK: ", tostring(ev.error), "\n") end
       if progress then progress(ev) end
     end
@@ -80,7 +130,11 @@ local function run()
     view_draw(self)
     if self == v and self.mode == "reading" and self.reading_ready and self.md_view:is_ready()
         and core.active_view == self and self.size.y > 0 then
-      if not first_reading then assert(not backend.get_word_worker_stats().running, "Word started before Reading frame") end
+      if not first_reading then
+        local running = backend.get_word_worker_stats().running
+        if variant == "READING_BASE" then assert(not running, "Word started with prewarm disabled") end
+        if variant == "READING_ON" then log:write("READING prewarm before draw=", tostring(running), "\n") end
+      end
       read_in_frame = true
     end
   end
@@ -104,17 +158,25 @@ local function run()
     draw_in_frame, read_in_frame = false, false
   end
   local reading_start = system.get_time()
-  if variant == "A" or variant == "READING_BASE" or variant == "READING_ON" then
+  local reading_dwell = ({D15=1.5, D30=3})[variant]
+  if variant == "A" or reading_dwell or variant == "READING_BASE" or variant == "READING_ON" then
     v = View(path, {mode = "reading"})
     node:add_view(v)
     wait_for(function() return first_reading end, "painted Reading")
-    if variant ~= "A" then
+    if not reading_dwell and variant ~= "A" then
       log:write(("SAMPLE %s %.1f\n"):format(variant, (first_reading-reading_start)*1000))
       v:dispose()
       return
     end
-    wait_for(function() return backend.get_word_worker_stats().ready end, "warm private Word", 20)
-    assert(backend.get_word_worker_stats().owned_pid > 0)
+    if reading_dwell then
+      wait_for(function() return system.get_time() - first_reading >= reading_dwell end, "user dwell")
+      local word = backend.get_word_worker_stats()
+      log:write(("DWELL %s %dms private_running=%s ready=%s\n"):format(variant,
+        math.floor((system.get_time()-first_reading)*1000), tostring(word.running), tostring(word.ready)))
+    else
+      wait_for(function() return backend.get_word_worker_stats().ready end, "warm private Word", 20)
+      assert(backend.get_word_worker_stats().owned_pid > 0)
+    end
     assert(not backend.get_office_queue_stats().active, "runtime-only warmup opened a document")
     log:write(("READING %.1f\n"):format((first_reading-reading_start)*1000))
     t0 = system.get_time()
@@ -129,12 +191,47 @@ local function run()
   if variant ~= "SEED" then
     wait_for(function() assert(not v.error_message, v.error_message); return not v.active_export_handle end, "full export")
   end
-  local expected = ({A="slice", B="slice", SEED="slice", HOME="home_cache", FULL="full_cache"})[variant]
+  local expected = ({A="slice", B="slice", X="slice", S="slice", D15="slice", D30="slice", SEED="slice", HOME="home_cache", FULL="full_cache"})[variant]
   assert(actual == expected, "expected " .. expected .. ", drew " .. tostring(actual))
   local total = (t6-t0)*1000
-  if variant == "A" or variant == "B" then
+  if variant == "A" or variant == "B" or variant == "X" or variant == "S" or reading_dwell then
     assert(marks and t5, "missing Word profile or page-1 raster event")
-    assert((variant == "A") == (marks.warm == true), "wrong Word runtime path")
+    if not reading_dwell then
+      assert((variant ~= "X") == (marks.warm == true), "wrong Word runtime path")
+    end
+    local sub = marks.startup or {}
+    local function delta(a, b) return tonumber(a) and tonumber(b) and (tonumber(b) - tonumber(a)) or nil end
+    local detail = {
+      T0_to_PS = delta(t0 * 1000, sub.ps_entry),
+      PS_Library = delta(sub.ps_entry, sub.library_ready),
+      Assembly_Load = tonumber(sub.assembly and sub.assembly.load_ms),
+      Assembly_CacheTotal = tonumber(sub.assembly and sub.assembly.elapsed_ms),
+      PS_to_Activator = delta(sub.ps_entry, sub.bind_start),
+      Word_Spawn = delta(sub.spawn_start or sub.bind_start, sub.spawn_end),
+      Word_Bind = delta(sub.spawn_end or sub.bind_start, sub.bind_end),
+      Word_Init = delta(sub.bind_end, sub.init_end or marks.t1),
+      ready_to_T1 = delta(sub.init_end, marks.t1),
+      cover_xml = tonumber(marks.cover_xml_ms),
+      cover_com = tonumber(marks.cover_com_ms),
+    }
+    if variant == "B" then
+      local word = backend.get_word_worker_stats()
+      assert(word.ready and word.owned_pid == owned_word, "cold export did not retain the same private Word PID")
+    end
+    if preview_profile then
+      local pdf = preview_profile.worker or {}
+      detail.WinRT_ready_before_T4 = delta(pdf.ready, marks.t4)
+      detail.WinRT_worker_setup = delta(pdf.entry, pdf.ready)
+      detail.WinRT_dispatch_from_T4 = delta(marks.t4, pdf.received)
+      detail.WinRT_load = tonumber(preview_profile.load_ms)
+      detail.WinRT_inspect = tonumber(preview_profile.inspect_ms)
+      detail.WinRT_render = tonumber(preview_profile.render_ms)
+    end
+    local fields = {}
+    for key, value in pairs(detail) do fields[#fields+1] = ("%s=%.2f"):format(key, value) end
+    table.sort(fields)
+    log:write("DETAIL ", variant, " ", table.concat(fields, " "), "\n")
+    if sub.assembly then log:write("ASSEMBLY ", variant, " hit=", tostring(sub.assembly.hit), "\n") end
     local ts = {t0}
     for _, k in ipairs({"t1", "t2", "t3", "t4"}) do ts[#ts+1] = assert(tonumber(marks[k])) / 1000 end
     ts[#ts+1], ts[#ts+2] = t5, t6

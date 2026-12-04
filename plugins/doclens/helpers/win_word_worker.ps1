@@ -1,6 +1,8 @@
-param([Parameter(Mandatory)][string]$StopFile, [ValidateRange(1,60)][int]$IdleSeconds = 60)
+param([Parameter(Mandatory)][string]$StopFile, [Parameter(Mandatory)][string]$RuntimeCacheDir, [ValidateRange(1,60)][int]$IdleSeconds = 60)
+$psEntry = [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'win_render.ps1') -LibraryOnly
+$nativeStartup = @{ ps_entry=$psEntry; library_ready=(Get-WordProfileClock) }
 
 $lease = $null
 $locked = $false
@@ -10,10 +12,12 @@ $reader = $null
 $job = $null
 $ready = $false
 try {
-  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-  $lease = [Threading.Mutex]::new($false, "Local\Pragtical.DocLens.Word.$sid")
+  $lease = New-DocLensWordMutex
   try { $locked = $lease.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
-  if (!$locked) { throw 'A DocLens Word runtime is already active in this user session' }
+  if (!$locked) {
+    Emit-Event @{event='leased'; error='A DocLens Word runtime is already active in this user session'}
+    return
+  }
   $registry = 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WINWORD.EXE'
   $exe = $null
   foreach ($view in 'Registry64','Registry32') {
@@ -29,9 +33,15 @@ try {
   if (!$exe -or [IO.Path]::GetFileName($exe) -ine 'WINWORD.EXE' -or ![IO.File]::Exists($exe)) {
     throw 'Word executable unavailable'
   }
-  Add-Type -Path (Join-Path $PSScriptRoot 'word_runtime.cs')
+  . (Join-Path $PSScriptRoot 'word_runtime_cache.ps1')
+  $nativeStartup.assembly_start = Get-WordProfileClock
+  $assemblyLoad = Import-DocLensWordRuntime -Source (Join-Path $PSScriptRoot 'word_runtime.cs') -CacheDir $RuntimeCacheDir
+  $nativeStartup.assembly_end = Get-WordProfileClock
+  $nativeStartup.assembly = $assemblyLoad
   if ([IO.File]::Exists($StopFile)) { return }
+  $nativeStartup.spawn_start = Get-WordProfileClock
   $runtime = [DocLensWordRuntime]::new($exe)
+  $nativeStartup.spawn_end = Get-WordProfileClock
   $ownedPid = $runtime.Process.Id
   if ($ownedPid -le 0) { throw 'Unable to verify private Word PID' }
   $window = $null
@@ -44,14 +54,16 @@ try {
   if ($null -eq $window) { throw 'Private Word document window unavailable' }
   try { $app = $window.Application }
   finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($window) }
+  $nativeStartup.bind_end = Get-WordProfileClock
   Enforce-MacroSecurity -App $app -ProgId 'Word.Application'
   $app.Visible = $false
   $app.DisplayAlerts = 0
   $app.ScreenUpdating = $false
   $blank = $app.ActiveDocument
   try { $blank.Close(0) } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($blank) }
+  $nativeStartup.init_end = Get-WordProfileClock
   $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
-  Emit-Event @{event='ready'; worker_pid=$PID; owned_pid=$ownedPid}
+  Emit-Event @{event='ready'; worker_pid=$PID; owned_pid=$ownedPid; assembly=$assemblyLoad}
   $ready = $true
   while (![IO.File]::Exists($StopFile)) {
     $pending = $reader.ReadLineAsync()
@@ -61,24 +73,30 @@ try {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
     $job = $line | ConvertFrom-Json
     if ($job.cmd -eq 'shutdown') { break }
-    if ($job.action -ne 'export_pdf' -or !$job.input_path -or !$job.out_pdf) { throw 'Invalid Word worker job' }
+    $Action = [string]$job.action
+    $kind = if ($Action -eq 'export_pdf') { 1 } elseif ($Action -eq 'doc_to_docx') { 2 } else { 0 }
+    $output = if ($kind -eq 1) { $job.out_pdf } elseif ($kind -eq 2) { $job.out_docx }
+    if (!$kind -or !$job.input_path -or !$output) { throw 'Invalid Word worker job' }
     $job | Add-Member -NotePropertyName worker_stop -NotePropertyValue $StopFile
-    $Action = 'export_pdf'
-    $PreviewEarly = $job.preview_early -eq $true
+    $PreviewEarly = $kind -eq 1 -and $job.preview_early -eq $true
     $path = (Resolve-Path -LiteralPath ([string]$job.input_path)).Path
     $extension = [IO.Path]::GetExtension($path).ToLowerInvariant()
     if ($extension -in '.docx','.docm','.dotx','.dotm' -and (Test-DocxOleMagic -Path $path)) {
       throw "This $extension file is encrypted / password-protected."
     }
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-OfficeComExport -ProgId 'Word.Application' -SrcPath $path -DestPath $job.out_pdf -Kind 1 `
-      -WithMarkup ($job.include_markup -eq $true) -PrivateApp $app -PrivatePid $ownedPid
+    Invoke-OfficeComExport -ProgId 'Word.Application' -SrcPath $path -DestPath $output -Kind $kind `
+      -WithMarkup ($job.include_markup -eq $true) -PrivateApp $app -PrivatePid $ownedPid -PrivateStartup $nativeStartup
     $sw.Stop()
     Assert-ExportNotCancelled
-    $info = Get-ExportedPdfInfo -Path $job.out_pdf
     $docs = $app.Documents
     try { if ($docs.Count -ne 0) { throw 'Private Word did not close its document' } }
     finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($docs) }
+    if ($kind -eq 2) {
+      Emit-Event @{event='done'; ok=$true; backend='word'; docx_path=$output}
+      continue
+    }
+    $info = Get-ExportedPdfInfo -Path $output
     Emit-Event @{event='done'; ok=$true; backend='word'; export_mode=$script:ExportModeTag;
       pdf_path=$job.out_pdf; page_count=$info.page_count; page_sizes=$info.page_sizes;
       load_ms=$info.load_ms; inspect_ms=$info.inspect_ms;
