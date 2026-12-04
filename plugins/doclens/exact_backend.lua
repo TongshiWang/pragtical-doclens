@@ -3,6 +3,7 @@ local core = require "core"
 local common = require "core.common"
 local config = require "core.config"
 local json = require "core.json"
+local word_worker = require "plugins.doclens.word_worker"
 
 local backend = {}
 
@@ -441,6 +442,11 @@ local function run_win_helper(job, opts, handle)
   if handle and handle.cancelled then
     return nil, "cancelled"
   end
+  -- A disposable Word converter and the retained runtime must not coexist.
+  if (not job.backend or job.backend == "auto" or job.backend == "word")
+      and (job.action == "export_pdf" or job.action == "doc_to_docx") then
+    word_worker.shutdown()
+  end
 
   local jid = handle and handle.id or next_id("job")
   local job_dir = (opts.job_dir) or CACHE_ROOT .. PATHSEP .. "_jobs"
@@ -612,7 +618,7 @@ function backend.get_worker_stats()
   }
 end
 
-function backend.shutdown_worker()
+local function shutdown_pdf_worker()
   local pending = pdf_worker.queue
   pdf_worker.queue = {}
   for _, item in ipairs(pending) do
@@ -638,6 +644,27 @@ function backend.shutdown_worker()
   end
 end
 
+function backend.shutdown_worker()
+  local active = office_active
+  if active and active.cancel_file then active:cancel() end
+  word_worker.shutdown()
+  if active and active.cancel_file and active.proc then
+    -- Let the disposable exporter observe cancellation and close its
+    -- read-only document before the host drops the pipes.
+    pcall(active.proc.wait, active.proc, 5000)
+  end
+  shutdown_pdf_worker()
+end
+
+function backend.get_word_worker_stats() return word_worker.stats() end
+
+function backend.warm_word_runtime(path, pref)
+  if not word_worker.supports(path, pref) then return false end
+  if office_active or #office_queue > 0 then return false, "busy" end
+  common.mkdirp(CACHE_ROOT)
+  return word_worker.warm(CACHE_ROOT .. PATHSEP .. next_id("word_stop"))
+end
+
 local function start_worker_watchdog()
   if pdf_worker.watchdog_started then return end
   pdf_worker.watchdog_started = true
@@ -653,7 +680,7 @@ local function start_worker_watchdog()
       if not pdf_worker.busy and #pdf_worker.queue == 0
          and (system.get_time() - (pdf_worker.last_used or 0)) >= WORKER_IDLE_TIMEOUT_SEC
       then
-        backend.shutdown_worker()
+        shutdown_pdf_worker()
         break
       end
     end
@@ -1431,6 +1458,45 @@ local function pdf_output_paths(path, include_markup, is_pdf)
     is_pdf and path or (dir .. PATHSEP .. (include_markup and "exact_rev.pdf" or "exact.pdf"))
 end
 
+local function home_cache_paths(dir, pref, markup)
+  local stem = dir .. PATHSEP .. "preview_home_" .. pref .. (markup and "_rev" or "")
+  return stem .. ".pdf", stem .. "_meta.json"
+end
+
+local function read_home_cache(pdf, meta_file, sig, pref, markup)
+  local meta = read_json(meta_file)
+  local stat = backend.quick_stat_sig(pdf)
+  if not (stat and meta and meta.schema_version == backend.CACHE_SCHEMA_VERSION
+      and meta.signature == sig and meta.pdf_stat == stat and meta.requested_backend == pref
+      and meta.include_markup == markup and meta.backend == "word" and type(meta.page_size) == "table"
+      and (tonumber(meta.page_size.w) or 0) > 0 and (tonumber(meta.page_size.h) or 0) > 0) then return nil end
+  return meta.page_size
+end
+
+local function save_home_cache(slice, pdf, meta_file, page_size, sig, pref, markup)
+  local f = io.open(slice, "rb")
+  if not f then return end
+  -- Never block the GUI on copying a very large image-heavy cover.
+  local bytes = f:read(4 * 1024 * 1024 + 1)
+  f:close()
+  if not bytes or #bytes > 4 * 1024 * 1024 or bytes:sub(1, 5) ~= "%PDF-" then return end
+  if atomic_write_file(pdf, bytes) then
+    write_json_atomic(meta_file, {schema_version=backend.CACHE_SCHEMA_VERSION, signature=sig,
+      requested_backend=pref, backend="word", include_markup=markup, page_size=page_size,
+      pdf_stat=backend.quick_stat_sig(pdf)})
+  end
+end
+
+local function clear_home_cache(dir, markup)
+  for _, key in ipairs({"word", "auto"}) do
+    local pdf, meta = home_cache_paths(dir, key, markup)
+    if system.get_file_info(meta) or system.get_file_info(pdf) then
+      os.remove(meta)
+      remove_preview_slice(pdf)
+    end
+  end
+end
+
 local function preload_path_key(path)
   local norm = common.normalize_path(path)
   return PLATFORM == "Windows" and safe_lower(norm) or norm
@@ -1451,7 +1517,7 @@ function backend.preload_pdf(path, opts, callback)
   local _, meta_file, pdf = pdf_output_paths(path, markup, false)
   if is_valid_pdf_meta(read_json(meta_file), sig, pdf, markup) then return end
   local job = {path = preload_path_key(path), signature = sig, markup = markup,
-    options = {backend = opts.backend, include_markup = markup}, done = callback}
+    options = {backend = opts.backend, include_markup = markup, word_runtime = opts.word_runtime}, done = callback}
   job.options.preload = job
   background_pdf = job
   job.handle = backend.prepare_pdf(path, job.options, function(meta, err)
@@ -1511,6 +1577,7 @@ function backend.prepare_pdf(path, opts, callback)
     local cached = read_json(pdf_meta_file)
     if is_valid_pdf_meta(cached, sig, out_pdf, include_markup) then
       cached.cache_hit = true
+      if not is_pdf then clear_home_cache(doc_cache, include_markup) end
       backend.touch_cache_dir(doc_cache)
       if opts.on_progress then
         pcall(opts.on_progress, {
@@ -1599,6 +1666,21 @@ function backend.prepare_pdf(path, opts, callback)
         local slice = preview_early and (preload or opts.focus) and
           (doc_cache .. PATHSEP .. "preview_slice_" .. handle.id .. ".pdf") or nil
         local cancel_file = doc_cache .. PATHSEP .. handle.id .. ".cancel"
+        local home_pdf, home_meta
+        if preview_early then home_pdf, home_meta = home_cache_paths(doc_cache, pref, include_markup) end
+        local home_size = not opts.force and focus.home and home_pdf and opts.on_preview
+          and read_home_cache(home_pdf, home_meta, sig, pref, include_markup)
+        if home_size then slice = nil end
+        local draw_ack = (slice or home_size) and (doc_cache .. PATHSEP .. handle.id .. ".drawn")
+        local function acknowledge_draw()
+          if draw_ack and not finalized and not handle.cancelled then atomic_write_file(draw_ack, "drawn") end
+        end
+        if home_size then
+          opts.on_preview({backend="word", pdf_path=home_pdf, page_sizes={home_size}, page_count=1,
+            slice_from=1, slice_to=1, target_page=1, provisional=true, cached_home=true,
+            drawn=acknowledge_draw})
+          backend.touch_cache_dir(doc_cache)
+        end
         local focus_file = preload and slice and (slice .. ".focus.json")
         if focus_file then
           preload.focus_file = focus_file
@@ -1611,23 +1693,30 @@ function backend.prepare_pdf(path, opts, callback)
             enqueue_worker_request({cmd = "ping"}, { priority = "low", timeout_ms = 5000 }, handle)
           end
         end
-        if opts.on_preview and preview_early then warm_worker() end
         local function progress(ev)
+          if ev.stage == "exporting_pdf" and opts.on_preview and preview_early then warm_worker() end
           if ev.stage == "pdf_slice_published" and ev.slice_pdf == slice and opts.on_preview then
             local from, to = tonumber(ev.slice_from), tonumber(ev.slice_to)
             local count, target = tonumber(ev.total_pages), tonumber(ev.target_page)
             if not from or not to or not count or not target
-                or from < 1 or to ~= from + 1 or to > count
+                or from < 1 or to < from or to > from + 1 or to > count
                 or target < from or target > to then return end
+            forward_progress(ev)
             enqueue_worker_request({cmd = "inspect_pdf", pdf_path = slice}, {
-              timeout_ms = opts.timeout_ms,
+              priority = "high", timeout_ms = opts.timeout_ms,
             }, handle, function(r)
               if finalized or full_reported or handle.cancelled or not (r and r.ok)
                   or type(r.page_sizes) ~= "table" or #r.page_sizes ~= to - from + 1 then return end
+              if ev.home == true and from == 1 and to == 1 and ev.backend == "word" and home_pdf then
+                save_home_cache(slice, home_pdf, home_meta, r.page_sizes[1], sig, pref, include_markup)
+                backend.touch_cache_dir(doc_cache)
+                backend.schedule_disk_prune()
+              end
               local sizes = {}
               for i = 1, count do sizes[i] = r.page_sizes[i - from + 1] or r.page_sizes[1] end
               opts.on_preview({backend = ev.backend, pdf_path = slice, page_sizes = sizes,
-                page_count = count, slice_from = from, slice_to = to,
+                page_count = count, slice_from = from, slice_to = to, provisional = ev.provisional == true,
+                drawn = acknowledge_draw,
                 target_page = target, target_y_ratio = tonumber(ev.target_y_ratio) or 0})
             end)
           elseif ev.stage == "pdf_published" then
@@ -1657,7 +1746,7 @@ function backend.prepare_pdf(path, opts, callback)
           end
         end
         handle.cancel_file = cancel_file
-        local ok_call, r_res, r_err = pcall(run_win_helper, {
+        local export_job = {
           action = "export_pdf",
           input_path = path,
           out_pdf = out_pdf,
@@ -1665,20 +1754,31 @@ function backend.prepare_pdf(path, opts, callback)
           include_markup = include_markup,
           preview_early = preview_early == true,
           slice_pdf = slice,
+          draw_ack = draw_ack,
+          wait_for_home_draw = home_size ~= nil and home_size ~= false,
+          home = focus.home == true,
+          profile = opts.profile == true,
           focus_heading = focus.focus_heading,
           focus_ratio = focus.focus_ratio,
           focus_page = focus.focus_page,
           focus_y_ratio = focus.focus_y_ratio,
           focus_file = focus_file,
           cancel_file = cancel_file,
-        }, {
-          job_dir = doc_cache,
-          timeout_ms = opts.timeout_ms,
-          on_progress = progress,
-        }, handle)
+        }
+        local export_opts = {job_dir = doc_cache, timeout_ms = opts.timeout_ms, on_progress = progress}
+        local ok_call, r_res, r_err = pcall(function()
+          if opts.word_runtime ~= false and word_worker.supports(path, pref) then
+            local r, e = word_worker.run(export_job, export_opts, handle)
+            if (r and r.ok) or handle.cancelled then return r, e end
+            if e and opts.profile then forward_progress({stage="word_runtime_fallback", error=e}) end
+            handle.owned_com_pid = nil
+          end
+          return run_win_helper(export_job, export_opts, handle)
+        end)
         finalized = true
         handle.cancel_file = nil
         os.remove(cancel_file)
+        if draw_ack then os.remove(draw_ack) end
         if focus_file then os.remove(focus_file); preload.focus_file = nil end
         if slice then
           -- The completion callback below must stop issuing slice renders
@@ -1770,7 +1870,7 @@ function backend.prepare_pdf(path, opts, callback)
         load_ms = res.load_ms,
         inspect_ms = res.inspect_ms,
       }
-      write_json_atomic(pdf_meta_file, meta)
+      if write_json_atomic(pdf_meta_file, meta) and not is_pdf then clear_home_cache(doc_cache, include_markup) end
       backend.touch_cache_dir(doc_cache, true)
       backend.schedule_disk_prune()
       callback(meta)

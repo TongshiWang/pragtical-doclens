@@ -70,7 +70,13 @@ Configure DocLens in **Tools > Settings > Plugins > DocLens**. Settings include 
 
 ### Faster switching to Exact Layout
 
-On Windows, Microsoft Word exports a two-page preview for cold documents longer than three pages. When switching from Reading Mode, it first tries the current heading, then estimates the page from the scroll position. The same Word instance finishes the full PDF in the background; the visible pages, position, and zoom are retained when it takes over. Search opened during the preview waits for the full PDF and then runs automatically. The temporary preview is not part of the export cache.
+On Windows, the **Warm Private Word Runtime** setting (`warm_word_runtime`, on by default) starts a private Word instance only after the active Reading tab has drawn. It does not open the document. The instance closes after 60 seconds without a job or when Pragtical exits. DocLens still supports the disposable converter when no warmed instance is available.
+
+When the requested location is the top of page 1, Word exports just the first page. DocLens defers TOC repair only when it can verify that a field-free cover is separated from the remaining content by a next-page section break; otherwise it repairs the TOC before previewing. For other locations it still uses the current heading or scroll position and can export a two-page slice. Only the target page is rasterized before the first frame. The full PDF keeps print quality and heading anchors; text search waits for it.
+
+If a home preview was shown but full export did not finish, the preview can be reused when reopening the unchanged document. It is stored separately by document fingerprint, exporter preference, cache schema and markup setting. It counts against the disk quota and is removed once the full PDF cache is ready.
+
+Run `tests/cold_home.ps1 -Pragtical <install> -Sample <19-page DOCX>` to measure page-1 presentation with warm Word, cold Word, and both cache types in an isolated GUI session. The suite reports P50/P95 separately; use `-Lifecycle` to include idle and shutdown checks.
 
 **Preload Exact Layout in Reading Mode** (`preload_exact_in_reading`, default `true`) is available under **Tools > Settings > Plugins > DocLens**. After the active Reading tab stays idle for about 1.25 seconds, DocLens can silently prepare an uncached Office document. It runs at most one idle export at a time. Switching to Exact Layout joins the same in-flight export or uses the completed cache. If the full export has already started, the join uses it without restarting Word for a slice. PDFs and inactive restored tabs do not trigger it.
 

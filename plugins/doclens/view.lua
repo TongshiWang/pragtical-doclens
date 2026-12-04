@@ -1795,7 +1795,7 @@ function DocLensView:show_exact_slice(meta, render_scale)
   local local_page = meta.target_page - meta.slice_from + 1
   local gen = self.load_generation
   self.active_render_handle = exact_backend.render_pages(meta.pdf_path, self.path, {
-    pages = {local_page, 3 - local_page}, scale = render_scale, preview_slice = true,
+    pages = {local_page}, scale = render_scale, preview_slice = true, priority = "high",
     on_page = function(ev)
       if self.load_generation == gen and self._exact_slice_only == meta then
         self:attach_page_image(meta.slice_from + ev.page - 1, ev.path, false)
@@ -1830,7 +1830,7 @@ function DocLensView:promote_exact_slice(meta, render_scale)
   self.exact_backend_used = meta.backend
   self._exact_slice_only = nil
 
-  if #meta.page_sizes == #self.exact_pages
+  if #meta.page_sizes == #self.exact_pages and meta.backend == slice.backend
       and (meta.export_mode == "print_fast" or meta.export_mode == "print_markup") then
     -- These records may be on screen now. Keep decoded and scaled canvases;
     -- their temporary PNG paths must not survive past the source change.
@@ -1844,9 +1844,18 @@ function DocLensView:promote_exact_slice(meta, render_scale)
     end
     self:layout_exact_pages()
   else
-    -- A converter fallback or pagination mismatch must not reuse rasters.
-    self:release_all_canvases()
+    local cover = slice.provisional and self.exact_pages[1]
+    local size = meta.page_sizes[1]
+    local compatible = cover and cover.image and size and meta.backend == "word"
+      and (meta.export_mode == "print_fast" or meta.export_mode == "print_markup") and tonumber(size.w) == cover.pdf_w and tonumber(size.h) == cover.pdf_h
+    if not compatible then self:release_all_canvases() end
     self:init_exact_placeholders(meta, render_scale)
+    if compatible then
+      cover.png_path = nil
+      self.exact_pages[1], self.exact_pages_map[1] = cover, cover
+      self:layout_exact_pages()
+      self:enforce_canvas_lru({[1]=true})
+    end
   end
   local function restore(pos)
     local page = self.exact_pages[math.min(pos.index, #self.exact_pages)]
@@ -1870,7 +1879,12 @@ function DocLensView:promote_exact_slice(meta, render_scale)
 end
 
 local function export_focus(sync)
-  if not sync then return {} end
+  if not sync then return {home = true} end
+  if not sync.focus_heading and (sync.exact_page or 1) == 1 and (sync.ratio or 0) == 0
+      and (sync.exact_page_ratio or 0) <= 0 and (sync.exact_y or sync.reading_y or 0) <= 0
+      and (sync.exact_x or sync.reading_x or 0) == 0 then
+    return {home = true}
+  end
   return {focus_heading = sync.focus_heading, focus_ratio = sync.ratio,
     focus_page = sync.exact_page, focus_y_ratio = sync.exact_page_ratio}
 end
@@ -1951,6 +1965,7 @@ function DocLensView:load_exact_mode(force)
     backend = cfg.exact_backend or "auto",
     force = force,
     include_markup = self.show_revisions == true,
+    word_runtime = cfg.warm_word_runtime ~= false,
     focus = not self._restored_scroll_y and export_focus(self.pending_scroll_sync) or nil,
     on_progress = function(ev)
       if self.load_generation ~= gen then return end
@@ -2100,8 +2115,14 @@ function DocLensView:set_mode(target_mode)
     return
   end
 
-  self.pending_scroll_sync = self:capture_scroll_sync()
-  self.pending_scroll_ratio = self.pending_scroll_sync.ratio
+  local md_scroll = self.mode == "reading" and self.md_view and self.md_view.scroll
+  if target_mode == "exact" and md_scroll and not self._restored_scroll_y
+      and md_scroll.y == 0 and md_scroll.to.y == 0 and md_scroll.x == 0 and md_scroll.to.x == 0 then
+    self.pending_scroll_sync, self.pending_scroll_ratio = nil, nil
+  else
+    self.pending_scroll_sync = self:capture_scroll_sync()
+    self.pending_scroll_ratio = self.pending_scroll_sync.ratio
+  end
   -- A pixel offset belongs to its original layout, not the newly selected mode.
   self._restored_scroll_y = nil
   self._exact_preload_idle_token = nil
@@ -2688,6 +2709,7 @@ function DocLensView:schedule_exact_preload()
         self._exact_preload_attempt = token
         local h, err = exact_backend.preload_pdf(self.path, {
           backend = self:get_config().exact_backend or "auto",
+          word_runtime = self:get_config().warm_word_runtime ~= false,
           include_markup = self.show_revisions == true,
           signature = self.signature,
         }, function(meta)
@@ -2710,6 +2732,12 @@ end
 
 function DocLensView:update()
   DocLensView.super.update(self)
+  local drawn = self._exact_slice_drawn
+  self._exact_slice_drawn = nil
+  if drawn and drawn == self._exact_slice_only and drawn.drawn then
+    drawn.drawn()
+    drawn.drawn = nil
+  end
   if self.deferred_load then
     self:ensure_loaded()
   end
@@ -2761,7 +2789,14 @@ function DocLensView:update()
       elseif self.pending_scroll_ratio then
         self:apply_scroll_ratio(self.pending_scroll_ratio)
       end
-      if is_active then self:schedule_exact_preload() end
+      if is_active and self._reading_drawn_gen == self.load_generation then
+        if self._word_warm_gen ~= self.load_generation and cfg.warm_word_runtime ~= false
+            and cfg.enabled ~= false and not self.is_presentation and not self.is_pdf then
+          local _, reason = exact_backend.warm_word_runtime(self.path, cfg.exact_backend or "auto")
+          if reason ~= "busy" then self._word_warm_gen = self.load_generation end
+        end
+        self:schedule_exact_preload()
+      end
     end
   elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     local prev_w = self._last_exact_layout_w
@@ -3082,6 +3117,11 @@ function DocLensView:draw_exact_pages()
       if scaled then
         self:touch_page_lru(p)
         renderer.draw_canvas(scaled, draw_x, draw_y)
+        local slice = self._exact_slice_only
+        if on_screen and slice and slice.drawn and p.index == slice.target_page then
+          self._exact_slice_drawn = slice
+          if core.request_update then core.request_update(0) end
+        end
         if self.exact_text then self.exact_text:draw_page(p.index, draw_x, draw_y, tw, th) end
       else
         local ph = string.format("%s %d / %d", tr("Rendering page"), p.index, #self.exact_pages)
@@ -3124,6 +3164,11 @@ function DocLensView:draw()
     core.push_clip_rect(bx, by, bw, bh)
     self.md_view:draw()
     core.pop_clip_rect()
+    if bw > 0 and bh > 0 and core.active_view == self and self.reading_ready and self.md_view:is_ready()
+        and self._reading_drawn_gen ~= self.load_generation then
+      self._reading_drawn_gen = self.load_generation
+      if core.request_update then core.request_update(0) end
+    end
   elseif self.mode == "exact" and self.exact_ready then
     self:draw_exact_pages()
   end

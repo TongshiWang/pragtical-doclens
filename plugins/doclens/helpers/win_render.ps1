@@ -12,7 +12,8 @@ param(
   [int]$TargetWidth = 0,
   [string]$Backend = 'auto',
   [bool]$IncludeMarkup = $false,
-  [bool]$PreviewEarly = $false
+  [bool]$PreviewEarly = $false,
+  [switch]$LibraryOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -555,36 +556,126 @@ function Get-WordPreviewFocus {
 }
 
 function Assert-ExportNotCancelled {
-  if ($job.cancel_file -and [IO.File]::Exists([string]$job.cancel_file)) { throw 'Export cancelled' }
+  if (($job.cancel_file -and [IO.File]::Exists([string]$job.cancel_file)) -or
+      ($job.worker_stop -and [IO.File]::Exists([string]$job.worker_stop))) { throw 'Export cancelled' }
+}
+
+# Prove a field-free cover before a real next-page section boundary in
+# ordinary OOXML. Unknown structures (including header/footer references on
+# the cover) keep repair-before-preview. Page numbers saved in XML are stale.
+function Test-WordDetachedCover {
+  param([string]$Path)
+  $zip = $null
+  try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+    $parts = @{}
+    foreach ($name in '_rels/.rels','word/document.xml') {
+      $entry = @($zip.Entries | Where-Object FullName -IEQ $name)
+      if ($entry.Count -ne 1 -or $entry[0].FullName -cne $name -or $entry[0].Length -gt 16MB) { return $false }
+      $stream = $entry[0].Open()
+      try {
+        $settings = [Xml.XmlReaderSettings]::new()
+        $settings.DtdProcessing = 'Prohibit'
+        $settings.XmlResolver = $null
+        $settings.MaxCharactersInDocument = 16MB
+        $reader = [Xml.XmlReader]::Create($stream, $settings)
+        try {
+          $xml = [Xml.XmlDocument]::new()
+          $xml.XmlResolver = $null
+          $xml.Load($reader)
+          $parts[$name] = $xml
+        } finally { $reader.Dispose() }
+      } finally { $stream.Dispose() }
+    }
+    $rel = @($parts['_rels/.rels'].DocumentElement.ChildNodes | Where-Object {
+      $_.LocalName -eq 'Relationship' -and $_.GetAttribute('Type') -like '*/officeDocument'
+    })
+    if ($rel.Count -ne 1 -or $rel[0].GetAttribute('Target') -cnotin 'word/document.xml','/word/document.xml' -or
+        $rel[0].GetAttribute('TargetMode') -notin '', 'Internal') { return $false }
+    $docXml = $parts['word/document.xml']
+    $ns = [Xml.XmlNamespaceManager]::new($docXml.NameTable)
+    $w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+    $ns.AddNamespace('w',$w)
+    $body = $docXml.SelectSingleNode('/w:document/w:body',$ns)
+    if (!$body) { return $false }
+    foreach ($node in $body.ChildNodes) {
+      if ($node.NodeType -ne [Xml.XmlNodeType]::Element) { continue }
+      if ($node.NamespaceURI -ne $w -or $node.LocalName -notin 'p','tbl') { return $false }
+      # Check the actual field delimiters, not a literal TOC string which may
+      # be split across runs. Also reject imported content and revision markup.
+      if ($node.SelectSingleNode('.//*[local-name()="AlternateContent"] | .//w:fldChar | .//w:instrText | .//w:fldSimple | .//w:altChunk | .//w:subDoc | .//w:dataBinding | .//w:ins | .//w:del | .//w:moveFrom | .//w:moveTo | .//w:pPrChange | .//w:footnoteReference | .//w:endnoteReference | .//w:commentReference',$ns)) {
+        return $false
+      }
+      $section = $node.SelectSingleNode('w:pPr/w:sectPr',$ns)
+      if ($section) {
+        if ($section.SelectSingleNode('w:headerReference | w:footerReference | w:sectPrChange',$ns)) { return $false }
+        $type = $section.SelectSingleNode('w:type',$ns)
+        return (!$type -or $type.GetAttribute('val',$w) -ceq 'nextPage')
+      }
+      if ($node.SelectSingleNode('.//w:sectPr',$ns)) { return $false }
+    }
+  } catch { return $false }
+  finally { if ($zip) { $zip.Dispose() } }
+  return $false
+}
+
+function Get-WordSliceFocus {
+  if (!$job.focus_file) { return $job }
+  if ([IO.File]::Exists([string]$job.focus_file)) {
+    try { return ([IO.File]::ReadAllText([string]$job.focus_file, [Text.Encoding]::UTF8) | ConvertFrom-Json) }
+    catch { return $null }
+  }
+}
+
+function Get-WordProfileClock {
+  return [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency)
+}
+
+function Wait-WordPreviewDraw {
+  if (!$job.draw_ack) { return }
+  $wait = [Diagnostics.Stopwatch]::StartNew()
+  while (![IO.File]::Exists([string]$job.draw_ack) -and $wait.ElapsedMilliseconds -lt 3000) {
+    Assert-ExportNotCancelled
+    Start-Sleep -Milliseconds 15
+  }
 }
 
 function Publish-WordPreviewSlice {
-  param($Doc, $TocRepairs, [int]$Item)
-  if (-not $job.slice_pdf) { return }
+  param($Doc, $TocRepairs, [int]$Item, [bool]$DetachedCover, $Profile)
+  if (!$job.slice_pdf) { return $false }
   $path = [string]$job.slice_pdf
   $tmp = $path + '.part.pdf'
   try {
-    $focus = $job
-    if ($job.focus_file) {
-      # An in-flight preload requests this only if a tab joins before pagination.
-      if (-not [IO.File]::Exists([string]$job.focus_file)) { return }
-      $focus = [IO.File]::ReadAllText([string]$job.focus_file, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    $focus = Get-WordSliceFocus
+    if (!$focus) { return $false }
+    $isHomepage = $focus.home -eq $true
+    $provisional = $isHomepage -and $DetachedCover
+    $count = if ($provisional) { 1 } else { [int]$Doc.ComputeStatistics(2) }
+    if (!$provisional -and $count -le 3) { return $false }
+    if ($isHomepage) {
+      $target = @{ Page=1; Y=0 }
+      $from = $to = 1
+    } else {
+      $target = Get-WordPreviewFocus -Doc $Doc -TocRepairs $TocRepairs -Focus $focus -TotalPages $count
+      $from = [int][Math]::Min($target.Page, $count - 1)
+      $to = $from + 1
     }
-    $count = [int]$Doc.ComputeStatistics(2) # wdStatisticPages
-    if ($count -le 3) { return }
-    $target = Get-WordPreviewFocus -Doc $Doc -TocRepairs $TocRepairs -Focus $focus -TotalPages $count
-    $from = [int][Math]::Min($target.Page, $count - 1)
-    $to = $from + 1
-    # wdExportFromTo = 3; same options as the full export below.
+    # P0 found no consistent OnScreen gain. Keep Print so the raster can be
+    # reused without a quality shift when the authoritative PDF arrives.
+    if ($Profile) { $Profile.t3 = Get-WordProfileClock }
     $Doc.ExportAsFixedFormat($tmp, 17, $false, 0, 3, $from, $to, $Item, $false, $false, 0, $false, $false, $false)
     Atomic-MoveFile -TempPath $tmp -DestPath $path
-    Emit-Event ([PSCustomObject]@{
+    if ($Profile) { $Profile.t4 = Get-WordProfileClock }
+    Emit-Event @{
       event = 'stage'; stage = 'pdf_slice_published'; backend = 'word'; slice_pdf = $path
-      slice_from = $from; slice_to = $to; total_pages = $count
-      target_page = $target.Page; target_y_ratio = $target.Y
-    })
+      slice_from = $from; slice_to = $to; total_pages = $count; provisional = $provisional
+      target_page = $target.Page; target_y_ratio = $target.Y; home = $isHomepage; profile = $Profile
+    }
+    return $true
   } catch {
     # Full export is still useful even when slicing fails.
+    return $false
   } finally {
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
   }
@@ -787,12 +878,17 @@ function Invoke-OfficeComExport {
     [string]$SrcPath,
     [string]$DestPath,
     [int]$Kind, # 1 = PDF, 2 = DOCX
-    [bool]$WithMarkup = $false
+    [bool]$WithMarkup = $false,
+    $PrivateApp = $null,
+    [int]$PrivatePid = 0
   )
   $script:DocAnchors = @()
   $script:AnchorsMs = 0.0
   $procNames = Get-ComProcessNames -ProgId $ProgId -Family 'word'
-  $beforePids = Get-ComProcessSnapshot -ProcessNames $procNames
+  $beforePids = if ($null -eq $PrivateApp) { Get-ComProcessSnapshot -ProcessNames $procNames } else { @() }
+  if ($ProgId -like '*WPS*' -and $beforePids.Count -gt 0) {
+    throw 'Refusing to automate a running desktop WPS instance'
+  }
   $app = $null
   $docs = $null
   $doc = $null
@@ -806,22 +902,29 @@ function Invoke-OfficeComExport {
   [string]$tmpDest = [System.IO.Path]::Combine($destDir, ('doclens_tmp_' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + $destExt))
 
   try {
-    $t = [Type]::GetTypeFromProgID($ProgId)
-    if ($null -eq $t) { throw "ProgID not registered: $ProgId" }
-    $app = [Activator]::CreateInstance($t)
-    $afterPids = Get-ComProcessSnapshot -ProcessNames $procNames
-    $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
-    $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
-
-    # Do not change automation settings on an already-running Word instance.
-    if ($ProgId -eq 'Word.Application' -and $ownedPid -eq 0) {
-      throw 'Could not verify a private Word automation instance'
+    if ($null -ne $PrivateApp) {
+      if ($ProgId -ne 'Word.Application' -or $PrivatePid -le 0) { throw 'Invalid private Word runtime' }
+      $app = $PrivateApp
+      $ownedPid = $PrivatePid
+    } else {
+      $t = [Type]::GetTypeFromProgID($ProgId)
+      if ($null -eq $t) { throw "ProgID not registered: $ProgId" }
+      $app = [Activator]::CreateInstance($t)
+      $afterPids = Get-ComProcessSnapshot -ProcessNames $procNames
+      $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
+      $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
+      # Word is a single-use COM server; do not accept ambiguous activation.
+      if ($ownedPid -le 0 -or ($ProgId -eq 'Word.Application' -and $spawnedPids.Count -ne 1)) {
+        $spawnedPids = @()
+        throw 'Could not verify a private Office automation instance'
+      }
+      $app.Visible = $false
+      $app.DisplayAlerts = 0
+      try { $app.ScreenUpdating = $false } catch {}
     }
     Assert-ExportNotCancelled
-    $app.Visible = $false
-    $app.DisplayAlerts = 0
-    try { $app.ScreenUpdating = $false } catch {}
     Enforce-MacroSecurity -App $app -ProgId $ProgId
+    $profile = if ($job.profile) { @{ t1=(Get-WordProfileClock); warm=($null -ne $PrivateApp) } }
 
     Emit-Event ([PSCustomObject]@{
       event = 'stage'
@@ -834,6 +937,7 @@ function Invoke-OfficeComExport {
     $swOpen = [System.Diagnostics.Stopwatch]::StartNew()
     $doc = $docs.Open([string]$SrcPath, $false, $true, $false)
     $swOpen.Stop()
+    if ($profile) { $profile.t2 = Get-WordProfileClock }
     $script:OpenMs = [Math]::Round($swOpen.Elapsed.TotalMilliseconds, 1)
     Assert-ExportNotCancelled
 
@@ -841,17 +945,34 @@ function Invoke-OfficeComExport {
     $script:TocRepairMs = 0.0
     if ($Kind -eq 1) {
       $tocRepairs = @()
-      if ([IO.Path]::GetExtension($SrcPath).ToLowerInvariant() -in @('.doc', '.docx')) {
-        # Opened read-only above; the temporary repairs are never saved back.
+      $ext = [IO.Path]::GetExtension($SrcPath).ToLowerInvariant()
+      $canSlice = $PreviewEarly -and $Action -eq 'export_pdf' -and $ProgId -eq 'Word.Application' -and $job.slice_pdf
+      $needsRepair = $ext -in '.doc','.docx'
+      if ($job.wait_for_home_draw -and $ProgId -eq 'Word.Application') { Wait-WordPreviewDraw }
+      [int]$itemVal = if ($WithMarkup) { 7 } else { 0 }
+      $desiredTag = if ($WithMarkup) { 'print_markup' } else { 'print_fast' }
+      $cover = $false
+      if ($canSlice -and !$WithMarkup -and $ext -eq '.docx' -and (Get-WordSliceFocus).home -eq $true -and
+          (Test-WordDetachedCover -Path $SrcPath)) {
+        # SectionStart 2 is a physical next-page boundary; it does not need
+        # Word pagination or rely on cached/printed page numbers.
+        try { $cover = $doc.Sections.Count -gt 1 -and [int]$doc.Sections.Item(2).PageSetup.SectionStart -eq 2 } catch {}
+      }
+      Assert-ExportNotCancelled
+      if ($cover -and (Publish-WordPreviewSlice -Doc $doc -TocRepairs $tocRepairs -Item $itemVal -DetachedCover $true -Profile $profile)) {
+        Wait-WordPreviewDraw
+        $canSlice = $false
+      }
+      Assert-ExportNotCancelled
+      if ($needsRepair) {
+        # Read-only open: temporary repairs are never saved back.
         $swToc = [Diagnostics.Stopwatch]::StartNew()
         try { $tocRepairs = @(Repair-WordTocPageRefs -Doc $doc) } catch {}
         $script:TocRepairMs = [Math]::Round($swToc.Elapsed.TotalMilliseconds, 1)
       }
-      [int]$itemVal = if ($WithMarkup) { 7 } else { 0 }
-      $desiredTag = if ($WithMarkup) { 'print_markup' } else { 'print_fast' }
       Assert-ExportNotCancelled
-      if ($PreviewEarly -and $Action -eq 'export_pdf' -and $ProgId -eq 'Word.Application') {
-        Publish-WordPreviewSlice -Doc $doc -TocRepairs $tocRepairs -Item $itemVal
+      if ($canSlice -and (Publish-WordPreviewSlice -Doc $doc -TocRepairs $tocRepairs -Item $itemVal -Profile $profile)) {
+        Wait-WordPreviewDraw
       }
       Assert-ExportNotCancelled
       try {
@@ -914,7 +1035,7 @@ function Invoke-OfficeComExport {
     if ($null -ne $docs) {
       try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($docs) } catch {}
     }
-    if ($null -ne $app) {
+    if ($null -ne $app -and $null -eq $PrivateApp) {
       # Only suppress NormalTemplate and quit when we confirmed a private COM instance
       if ($spawnedPids.Count -gt 0) {
         try {
@@ -949,6 +1070,9 @@ function Invoke-PowerPointComExport {
   $script:AnchorsMs = 0.0
   $procNames = Get-ComProcessNames -ProgId $ProgId -Family 'powerpoint'
   $beforePids = Get-ComProcessSnapshot -ProcessNames $procNames
+  if ($ProgId -like '*WPP*' -and $beforePids.Count -gt 0) {
+    throw 'Refusing to automate a running desktop WPS instance'
+  }
   $app = $null
   $presentations = $null
   $pres = $null
@@ -968,6 +1092,9 @@ function Invoke-PowerPointComExport {
     $afterPids = Get-ComProcessSnapshot -ProcessNames $procNames
     $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
     $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
+    if ($ProgId -like '*WPP*' -and $ownedPid -le 0) {
+      throw 'Could not verify a private WPS presentation instance'
+    }
 
     # PowerPoint throws if Visible = $false; PpAlertLevel.ppAlertsNone = 1 (0 is invalid and leaves alerts enabled)
     try { $app.DisplayAlerts = 1 } catch {}
@@ -1299,6 +1426,25 @@ function Await-WinRT {
     return $t.Result
   }
 }
+
+function Get-ExportedPdfInfo {
+  param([string]$Path)
+  if (!$script:AsTaskGeneric) { Init-WinRTPdf }
+  $swLoad = [Diagnostics.Stopwatch]::StartNew()
+  $sf = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync((Resolve-Path -LiteralPath $Path).Path)) ([Windows.Storage.StorageFile])
+  $pdf = Await-WinRT ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])
+  $loadMs = [Math]::Round($swLoad.Elapsed.TotalMilliseconds, 1)
+  $swInspect = [Diagnostics.Stopwatch]::StartNew()
+  $sizes = @(for ($i=0; $i -lt $pdf.PageCount; $i++) {
+    $page = $pdf.GetPage([uint32]$i)
+    try {
+      @{page=$i+1; w=[Math]::Round([double]$page.Size.Width,2); h=[Math]::Round([double]$page.Size.Height,2)}
+    } finally { $page.Dispose() }
+  })
+  return @{page_count=$sizes.Count; page_sizes=$sizes; load_ms=$loadMs; inspect_ms=[Math]::Round($swInspect.Elapsed.TotalMilliseconds,1)}
+}
+
+if ($LibraryOnly) { return }
 
 try {
   if (-not $InputPath -or -not (Test-Path -LiteralPath $InputPath)) {
