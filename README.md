@@ -135,6 +135,7 @@ Copy `plugins/doclens/` into `<USERDIR>/plugins/doclens/` and restart Pragtical.
 
 - **Current Limitation**: Exact Layout Mode renders visual rasterized page canvases and does not yet support inline text selection or `Ctrl+F` search directly inside PDF pages. Press `Ctrl+Shift+M` anytime to switch to Reading Mode to search, select, and copy `.docx`/`.doc` text.
 - **Planned Next Milestone (v2)**: Overlay a lightweight, optional transparent text selection & `Ctrl+F` search layer on top of Exact Layout `Canvas` pages using extracted PDF character/word bounding boxes (`pdfium.dll` via LuaJIT FFI primary, `pdftotext -bbox-layout` CLI fallback), while keeping the existing WinRT rasterizer and dependency-free MIT core intact.
+- **Planned Side-by-Side Split Preview**: Add a one-click **Split Preview** toggle to the top toolbar to view the same Word/Presentation document side-by-side in linked **Reading Mode** (fast theme-aware reading, text selection/copy, search, and speaker notes) and **Exact Layout Mode** (native pagination, formulas, and complex tables), with bidirectional heading/slide anchor scroll sync and one-click collapse.
 
 ---
 
