@@ -391,6 +391,8 @@ end
 
 function DocLensView:close_exact_text()
   if self.exact_text then self.exact_text:close(); self.exact_text = nil end
+  self._exact_text_presented, self._exact_text_viewport_drawn = nil, nil
+  self._exact_text_idle_since, self._exact_text_viewport = nil, nil
   self._pan_button, self._pan_space = nil, nil
 end
 
@@ -404,9 +406,47 @@ function DocLensView:ensure_exact_text()
         tostring(exact_backend.quick_stat_sig(self.exact_pdf_path or "")),
         self.show_revisions and "markup" or "plain"}, ":"),
       pdfium_path = cfg.pdfium_path,
+      -- Explicit requests can bypass idle, but never the first real frame.
+      can_start = function() return self._exact_text_presented end,
     })
   end
   return self.exact_text
+end
+
+local EXACT_TEXT_IDLE = 0.35
+
+function DocLensView:update_exact_text()
+  if self.exact_text then
+    self.exact_text:visible(self:get_visible_page_indices())
+    return
+  end
+  local now = system.get_time()
+  local scroll = self.scroll
+  local x, y, tx, ty = scroll.x, scroll.y, scroll.to.x, scroll.to.y
+  local w, h, zoom = self.size.x, self.size.y, self.zoom_scale
+  local last = self._exact_text_viewport
+  if not last or last.x ~= x or last.y ~= y or last.tx ~= tx or last.ty ~= ty
+      or last.w ~= w or last.h ~= h or last.zoom ~= zoom or last.mode ~= self.zoom_mode then
+    self._exact_text_viewport = { x=x, y=y, tx=tx, ty=ty, w=w, h=h, zoom=zoom, mode=self.zoom_mode }
+    self._exact_text_idle_since = nil
+  end
+  if not self._exact_text_presented or not self._exact_text_viewport_drawn
+      or self.bg_rendering or self.viewport_inflight or self.viewport_render_due
+      or self._pan_button or self:scrollbar_dragging() or self.hd_rerender_due or self.hd_rerender_inflight
+      or math.abs(x-tx) > 0.5 or math.abs(y-ty) > 0.5 then
+    self._exact_text_idle_since = nil
+    return
+  end
+  self._exact_text_idle_since = self._exact_text_idle_since or now
+  local remaining = EXACT_TEXT_IDLE - (now - self._exact_text_idle_since)
+  if remaining <= 0 then
+    local text = self:ensure_exact_text()
+    if text then text:visible(self:get_visible_page_indices()) end
+  elseif core.request_update then
+    core.request_update(remaining)
+  else
+    core.redraw = true
+  end
 end
 
 function DocLensView:open_exact_search()
@@ -1744,35 +1784,9 @@ function DocLensView:load_exact_mode(force)
   local cfg = self:get_config()
   local render_scale = tonumber(cfg.render_scale) or 1.5
 
-  local completed_sync = false
-  local h = exact_backend.prepare_pdf(self.path, {
-    backend = cfg.exact_backend or "auto",
-    force = force,
-    include_markup = self.show_revisions == true,
-    on_progress = function(ev)
-      if self.load_generation ~= gen then return end
-      if ev.stage then self.progress_stage = ev.stage end
-      if ev.indeterminate ~= nil then self.progress_indeterminate = ev.indeterminate end
-      if ev.backend then self.exact_backend_used = ev.backend end
-      if ev.pdf_path then self.exact_pdf_path = ev.pdf_path end
-      if ev.page_count then self.progress_total = ev.page_count end
-      self.loading_message = self:describe_progress_stage(self.progress_stage)
-      core.redraw = true
-    end,
-  }, function(meta, err)
-    completed_sync = true
-    self.active_export_handle = nil
-    if self.load_generation ~= gen then return end
-
-    if not meta then
-      self.loading = false
-      self.bg_rendering = false
-      self.progress_indeterminate = false
-      self.error_message = err or tr("Exact Layout rendering failed.")
-      core.redraw = true
-      return
-    end
-
+  local completed_sync, preview_shown = false, false
+  local preview_sync
+  local function show_pdf(meta)
     self.exact_backend_used = meta.backend
     self.exact_cache_hit = meta.cache_hit == true
     if meta.pdf_path then self.exact_pdf_path = meta.pdf_path end
@@ -1784,7 +1798,7 @@ function DocLensView:load_exact_mode(force)
       self.progress_indeterminate = false
       self.error_message = tr("No rendered pages could be loaded.")
       core.redraw = true
-      return
+      return false
     end
 
     self.exact_ready = true
@@ -1801,9 +1815,63 @@ function DocLensView:load_exact_mode(force)
     self._last_vp_scroll_y = self.scroll.y or 0
     self._last_vp_scroll_to_y = self.scroll.to.y or 0
     -- The next update can apply a saved offset using the final viewport size.
-    -- Don't start rendering page 1 just to replace it immediately afterwards.
     if not self._restored_scroll_y then self:dispatch_viewport_render() end
     core.redraw = true
+    return true
+  end
+
+  local h = exact_backend.prepare_pdf(self.path, {
+    backend = cfg.exact_backend or "auto",
+    force = force,
+    include_markup = self.show_revisions == true,
+    on_progress = function(ev)
+      if self.load_generation ~= gen then return end
+      if ev.stage then self.progress_stage = ev.stage end
+      if ev.indeterminate ~= nil then self.progress_indeterminate = ev.indeterminate end
+      if ev.backend then self.exact_backend_used = ev.backend end
+      if ev.pdf_path then self.exact_pdf_path = ev.pdf_path end
+      if ev.page_count then self.progress_total = ev.page_count end
+      self.loading_message = self:describe_progress_stage(self.progress_stage)
+      core.redraw = true
+    end,
+    on_preview = function(meta)
+      if self.load_generation ~= gen or self.mode ~= "exact" then return end
+      local pending = not self._restored_scroll_y and self.pending_scroll_sync
+      preview_shown = show_pdf(meta)
+      if preview_shown and pending and pending.from == "reading" and pending.reading_y then
+        preview_sync = {state=pending, x=self.scroll.to.x, y=self.scroll.to.y,
+          zoom=self.zoom_scale, mode=self.zoom_mode}
+      end
+    end,
+  }, function(meta, err)
+    completed_sync = true
+    if self.load_generation ~= gen then return end
+    self.active_export_handle = nil
+    if preview_shown then
+      -- Keep already-presented canvases and the user's viewport. If the
+      -- provisional Reading->Exact scroll has not been changed, refine it.
+      if meta then
+        self.exact_anchors = type(meta.anchors) == "table" and meta.anchors or {}
+        local p = preview_sync
+        if #self.exact_anchors > 0 and p and self.mode == "exact" and not self._pan_button
+            and not self:scrollbar_dragging() and self.scroll.to.x == p.x and self.scroll.to.y == p.y
+            and self.zoom_scale == p.zoom and self.zoom_mode == p.mode then
+          self:apply_scroll_sync(p.state)
+          self:schedule_viewport_render(true)
+        end
+      else
+        core.warn("DocLens: could not finalize Word preview metadata: %s", tostring(err))
+      end
+      core.redraw = true
+    elseif meta then
+      show_pdf(meta)
+    else
+      self.loading = false
+      self.bg_rendering = false
+      self.progress_indeterminate = false
+      self.error_message = err or tr("Exact Layout rendering failed.")
+      core.redraw = true
+    end
   end)
 
   if not completed_sync and self.load_generation == gen then
@@ -2166,6 +2234,7 @@ end
 
 function DocLensView:zoom_by(delta)
   if self.mode ~= "exact" then return end
+  self._exact_text_idle_since = nil
   local anchor = self:exact_zoom_anchor()
   if self.zoom_mode == "fit" and self.exact_pages[1] then
     local p = self.exact_pages[1]
@@ -2187,6 +2256,7 @@ function DocLensView:zoom_out() self:zoom_by(-0.15) end
 
 function DocLensView:zoom_fit()
   if self.mode ~= "exact" then return end
+  self._exact_text_idle_since = nil
   local anchor = self:exact_zoom_anchor()
   self.zoom_mode = "fit"
   self.zoom_scale = 1.0
@@ -2454,11 +2524,8 @@ function DocLensView:update()
     local restored = self:apply_restored_scroll()
     if self._restored_scroll_y then return end -- viewport has not been laid out yet
     self:update_current_page()
-    if is_active then
-      local text = self:ensure_exact_text()
-      if text then text:visible(self:get_visible_page_indices()) end
-    end
     if just_activated then
+      self._exact_text_idle_since = nil
       local vis = self:get_visible_page_indices()
       local pinned, need_restore = {}, false
       for _, idx in ipairs(vis) do
@@ -2486,6 +2553,7 @@ function DocLensView:update()
     if self.viewport_render_due and system.get_time() >= self.viewport_render_due then
       self:dispatch_viewport_render()
     end
+    if is_active then self:update_exact_text() end
   end
 end
 
@@ -2734,7 +2802,7 @@ end
 function DocLensView:draw_exact_pages()
   local bx, by, bw, bh = self:get_content_bounds()
   core.push_clip_rect(bx, by, bw, bh)
-  local saw_missing = false
+  local saw_missing, visible_drawn, visible_missing = false, false, false
 
   for _, p in ipairs(self.exact_pages) do
     local tw = p.target_w or p.orig_w
@@ -2744,6 +2812,11 @@ function DocLensView:draw_exact_pages()
     if p_bot >= self.scroll.y - 120 and p_top <= self.scroll.y + bh + 120 then
       local scaled = self:ensure_page_scaled(p)
       local draw_x, draw_y = self:exact_page_rect(p)
+      local on_screen = bw > 0 and bh > 0 and draw_y < by+bh and draw_y+th > by
+        and draw_x < bx+bw and draw_x+tw > bx
+      if on_screen then
+        if scaled then visible_drawn = true else visible_missing = true end
+      end
       renderer.draw_rect(draw_x - 1, draw_y - 1, tw + 2, th + 2, style.divider)
       renderer.draw_rect(draw_x, draw_y, tw, th, { 255, 255, 255, 255 })
       if scaled then
@@ -2758,6 +2831,14 @@ function DocLensView:draw_exact_pages()
     end
   end
 
+  -- Every actually visible canvas (excluding overscan) has been submitted.
+  -- The worker is scheduled from a later update, never from this draw call.
+  local was_drawn = self._exact_text_viewport_drawn
+  self._exact_text_viewport_drawn = visible_drawn and not visible_missing
+  self._exact_text_presented = self._exact_text_presented or self._exact_text_viewport_drawn
+  if not was_drawn and self._exact_text_viewport_drawn and core.request_update then
+    core.request_update(0)
+  end
   if saw_missing and not self.viewport_inflight and self.viewport_render_due == nil then
     self:schedule_viewport_render(false)
   end
@@ -2840,11 +2921,23 @@ function DocLensView:on_mouse_pressed(button, x, y, clicks)
   local bx, by, bw, bh = self:get_content_bounds()
   if self.mode == "exact" and self.exact_ready and (button == "left" or button == "middle")
       and x >= bx and x < bx+bw and y >= by and y < by+bh then
-    if button == "left" and not self._pan_space and not DocLensView.space_down and not self.exact_hand
-       and self.exact_text and self.exact_text:press(x, y, clicks) then
-      self.cursor = "ibeam"
-      return true
+    if button == "left" and not self._pan_space and not DocLensView.space_down and not self.exact_hand then
+      local text = self.exact_text
+      if not text then
+        for _, p in ipairs(self.exact_pages) do
+          local px, py, pw, ph = self:exact_page_rect(p)
+          if x >= px and x < px+pw and y >= py and y < py+ph then
+            text = self:ensure_exact_text()
+            break
+          end
+        end
+      end
+      if text and text:press(x, y, clicks) then
+        self.cursor = "ibeam"
+        return true
+      end
     end
+    self._exact_text_idle_since = nil
     self._pan_button = button
     self.scroll.to.x, self.scroll.to.y = self.scroll.x, self.scroll.y
     self:note_scroll_input(self, y_before, true)
@@ -2977,6 +3070,7 @@ function DocLensView:on_mouse_wheel(y, x)
   end
 
   if self.mode == "exact" then
+    self._exact_text_idle_since = nil
     if keymap.modkeys["ctrl"] then
       if dy > 0 then
         self:zoom_in()

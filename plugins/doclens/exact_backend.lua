@@ -1387,7 +1387,7 @@ end
 ---exact page dimensions (lightweight, zero bitmap rasterization) so the view can
 ---build non-jumping placeholders for arbitrarily long documents.
 ---@param path string
----@param opts? { backend?: string, force?: boolean, include_markup?: boolean, on_progress?: fun(ev:table), timeout_ms?: integer }
+---@param opts? { backend?: string, force?: boolean, include_markup?: boolean, on_progress?: fun(ev:table), on_preview?: fun(meta:table), timeout_ms?: integer }
 ---@param callback fun(meta?: table, err?: string)
 ---@return table handle
 function backend.prepare_pdf(path, opts, callback)
@@ -1430,7 +1430,9 @@ function backend.prepare_pdf(path, opts, callback)
 
   core.add_thread(function()
     local res, err
-    invalidate_rendered_png_dirs(doc_cache, include_markup)
+    if PLATFORM ~= "Windows" or is_pdf then
+      invalidate_rendered_png_dirs(doc_cache, include_markup)
+    end
 
     if PLATFORM == "Windows" then
       if is_pdf then
@@ -1467,27 +1469,52 @@ function backend.prepare_pdf(path, opts, callback)
           }, handle)
         end
       else
-        -- If the persistent worker is holding this exact PDF open, ask it to release first
-        if pdf_worker.proc and pdf_worker.ready then
-          local rel_done = false
-          enqueue_worker_request({
-            cmd = "close_pdf",
-            pdf_path = out_pdf,
-          }, {
-            priority = "high",
-            timeout_ms = 5000,
-          }, nil, function() rel_done = true end)
-          local rel_deadline = system.get_time() + 3
-          while not rel_done and system.get_time() < rel_deadline do
-            if handle.cancelled then return end
-            coroutine.yield(0.01)
-          end
-        end
-
         local acquired, qerr = acquire_office_slot(handle, opts.on_progress)
         if not acquired then
           if not handle.cancelled then callback(nil, qerr or "cancelled") end
           return
+        end
+        invalidate_rendered_png_dirs(doc_cache, include_markup)
+        -- A queued export must release the PDF *after* it owns the Office slot:
+        -- the preceding job may have handed the same path to the render worker.
+        if pdf_worker.proc and pdf_worker.ready then
+          local rel_done = false
+          enqueue_worker_request({cmd = "close_pdf", pdf_path = out_pdf}, {
+            priority = "high", timeout_ms = 5000,
+          }, nil, function() rel_done = true end)
+          local rel_deadline = system.get_time() + 3
+          while not rel_done and system.get_time() < rel_deadline and not handle.cancelled do
+            coroutine.yield(0.01)
+          end
+        end
+        if handle.cancelled then release_office_slot(handle); return end
+
+        local finalized, reported = false, false
+        local preview_early = type(opts.on_preview) == "function" and (pref == "auto" or pref == "word")
+        -- Until final metadata is committed, never associate old anchors
+        -- with a newly published PDF (including a same-signature force load).
+        if preview_early then pcall(os.remove, pdf_meta_file) end
+        if preview_early and not (pdf_worker.proc and pdf_worker.ready) then
+          -- Overlap WinRT worker startup with the Word export. Never wait for
+          -- this opportunistic warmup; the first real request can retry.
+          enqueue_worker_request({cmd = "ping"}, { priority = "low", timeout_ms = 5000 }, handle)
+        end
+        local function progress(ev)
+          if ev.stage ~= "pdf_published" then
+            if opts.on_progress then opts.on_progress(ev) end
+            return
+          end
+          if not preview_early or reported then return end
+          reported = true
+          -- Only the final helper result may persist v3 metadata/anchors.
+          enqueue_worker_request({cmd = "inspect_pdf", pdf_path = out_pdf}, {
+            priority = "high", timeout_ms = opts.timeout_ms,
+          }, handle, function(r)
+            if finalized or handle.cancelled or not (r and r.ok)
+                or type(r.page_sizes) ~= "table" or #r.page_sizes == 0 then return end
+            opts.on_preview({backend = ev.backend, pdf_path = out_pdf,
+              page_count = r.page_count, page_sizes = r.page_sizes})
+          end)
         end
         local ok_call, r_res, r_err = pcall(run_win_helper, {
           action = "export_pdf",
@@ -1495,11 +1522,13 @@ function backend.prepare_pdf(path, opts, callback)
           out_pdf = out_pdf,
           backend = pref,
           include_markup = include_markup,
+          preview_early = preview_early,
         }, {
           job_dir = doc_cache,
           timeout_ms = opts.timeout_ms,
-          on_progress = opts.on_progress,
+          on_progress = progress,
         }, handle)
+        finalized = true
         release_office_slot(handle)
         if not ok_call then
           err = tostring(r_res)
@@ -1579,6 +1608,7 @@ function backend.prepare_pdf(path, opts, callback)
         word_ms = res.word_ms,
         open_ms = res.open_ms,
         export_ms = res.export_ms,
+        toc_repair_ms = res.toc_repair_ms,
         anchors_ms = res.anchors_ms,
         anchors = (type(res.anchors) == "table") and res.anchors or nil,
         load_ms = res.load_ms,

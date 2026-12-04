@@ -11,7 +11,8 @@ param(
   [int[]]$PageNumbers,
   [int]$TargetWidth = 0,
   [string]$Backend = 'auto',
-  [bool]$IncludeMarkup = $false
+  [bool]$IncludeMarkup = $false,
+  [bool]$PreviewEarly = $false
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,7 @@ if ($JobFile) {
   if ($job.backend)                   { $Backend = [string]$job.backend }
   if ($job.result_file)               { $ResultFile = [string]$job.result_file }
   if ($null -ne $job.include_markup)  { $IncludeMarkup = [bool]$job.include_markup }
+  if ($null -ne $job.preview_early)   { $PreviewEarly = [bool]$job.preview_early }
 }
 
 function Emit-Event {
@@ -190,6 +192,7 @@ $script:ExportModeTag = 'unknown'
 $script:OpenMs = 0.0
 $script:ExportMs = 0.0
 $script:AnchorsMs = 0.0
+$script:TocRepairMs = 0.0
 $script:DocAnchors = @()
 $script:BackendErrors = @()
 
@@ -200,28 +203,25 @@ function Normalize-TocTitle {
   return ($Text.Normalize([Text.NormalizationForm]::FormKC) -replace '[\p{Cc}\p{Cf}\s]+', ' ').Trim()
 }
 
-function Repair-WordTocPageRefs {
-  param($Doc)
-  $tocs = @($Doc.TablesOfContents | ForEach-Object { $_ })
-  if ($tocs.Count -eq 0) { return }
-  $ranges = @($tocs | ForEach-Object { [PSCustomObject]@{ Start = [int]$_.Range.Start; End = [int]$_.Range.End } })
-  $entries = @{}
-  $keys = @{}
-  $levels = @{}
-  foreach ($level in 1..9) {
-    try { $levels[[string]$Doc.Styles.Item(-19 - $level).NameLocal] = $level } catch {}
-  }
-  foreach ($toc in $tocs) {
-    foreach ($field in $toc.Range.Fields) {
-      if ([int]$field.Type -ne 37 -or $field.Locked) { continue } # wdFieldPageRef
-      $code = [string]$field.Code.Text
-      if ($code -notmatch '^\s*PAGEREF\s+"?(_Toc[a-z0-9_]+)"?(?:\s|$)') { continue }
+# Read each TOC as a single snapshot rather than querying every nested field's
+# Code, Paragraphs, Range and Style across the Word process boundary.
+function Get-WordTocPageRefs {
+  param($Doc, $Range)
+  try { [xml]$xml = [string]$Range.WordOpenXML } catch { $xml = $null }
+  if (-not $xml -or -not $xml.DocumentElement) {
+    # Some Word-compatible COM servers do not expose WordOpenXML. Preserve
+    # their field-based discovery, but still use the bulk target locator.
+    $levels = @{}
+    foreach ($level in 1..9) {
+      try { $levels[[string]$Doc.Styles.Item(-19 - $level).NameLocal] = $level } catch {}
+    }
+    foreach ($field in $Range.Fields) {
+      if ([int]$field.Type -ne 37 -or $field.Locked) { continue }
+      $code = $field.Code
+      if ([string]$code.Text -notmatch '^\s*PAGEREF\s+"?(_Toc[a-z0-9_]+)"?(?:\s|$)') { continue }
       $name = $Matches[1]
-      if ($Doc.Bookmarks.Exists($name)) { continue }
-      $p = $field.Code.Paragraphs.Item(1)
-      $prefix = $Doc.Range([int]$p.Range.Start, ([int]$field.Code.Start - 1))
-      # Word can report the beginning of the entire outer TOC field as the
-      # paragraph start of a nested field. Extract only the last visible row.
+      $p = $code.Paragraphs.Item(1).Range
+      $prefix = $Doc.Range([int]$p.Start, ([int]$code.Start - 1))
       $title = Normalize-TocTitle (([string]$prefix.Text -split '[\r\n]')[-1])
       if (-not $title) { continue }
       $level = 1
@@ -229,49 +229,262 @@ function Repair-WordTocPageRefs {
         $localName = [string]$field.Result.Style.NameLocal
         if ($levels.ContainsKey($localName)) { $level = $levels[$localName] }
       } catch {}
-      if (-not $entries.ContainsKey($name)) { $entries[$name] = [System.Collections.Generic.List[object]]::new() }
-      $entries[$name].Add([PSCustomObject]@{ Title = $title; Level = $level })
-      $keys[$title] = $null
+      [PSCustomObject]@{ Name=$name; Title=$title; Level=$level }
+    }
+    return
+  }
+  $ns = [Xml.XmlNamespaceManager]::new($xml.NameTable)
+  $w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+  $ns.AddNamespace('w', $w)
+  foreach ($row in $xml.SelectNodes('//w:document/w:body//w:p', $ns)) {
+    $level = 1
+    $style = $row.SelectSingleNode('w:pPr/w:pStyle/@w:val', $ns)
+    if ($style -and $style.Value -match '^TOC([1-9])$') { $level = [int]$Matches[1] }
+    $visible = [Text.StringBuilder]::new()
+    $fields = [System.Collections.Generic.Stack[object]]::new()
+    foreach ($node in $row.SelectNodes('.//w:t|.//w:tab|.//w:br|.//w:instrText|.//w:fldChar', $ns)) {
+      if ($node.LocalName -eq 'fldChar') {
+        switch ($node.GetAttribute('fldCharType', $w)) {
+          'begin' {
+            $fields.Push(@{ Prefix = $visible.ToString(); Code = [Text.StringBuilder]::new()
+                Locked = $node.GetAttribute('fldLock', $w) -in @('true', '1', 'on'); Result = $false })
+          }
+          'separate' { if ($fields.Count) { $fields.Peek().Result = $true } }
+          'end' {
+            if (-not $fields.Count) { continue }
+            $field = $fields.Pop()
+            if (-not $field.Locked -and $field.Code.ToString() -match '^\s*PAGEREF\s+"?(_Toc[a-z0-9_]+)"?(?:\s|$)') {
+              $name = $Matches[1]
+              $title = Normalize-TocTitle $field.Prefix
+              if ($title) { [PSCustomObject]@{ Name = $name; Title = $title; Level = $level } }
+            }
+          }
+        }
+      } elseif ($node.LocalName -eq 'instrText') {
+        if ($fields.Count -and -not $fields.Peek().Result) { [void]$fields.Peek().Code.Append($node.InnerText) }
+      } elseif (-not $fields.Count -or $fields.Peek().Result) {
+        if ($node.LocalName -eq 't') { [void]$visible.Append($node.InnerText) }
+        else { [void]$visible.Append(' ') }
+      }
+    }
+  }
+}
+
+# Range.Text reads the main story in bulk. A cell end is emitted as CR+BEL
+# but occupies one Word character position. Check the resulting length against
+# Word's coordinates, then ask COM to validate only actual title candidates.
+function Get-WordTocPositions {
+  param($Doc, $Range, [int]$DocEnd, $Tocs, $Titles, $Budget)
+  $candidates = @{}
+  $start = 0
+  $intervals = @($Tocs | Sort-Object Start) + @([PSCustomObject]@{Start=$DocEnd; End=$DocEnd})
+  foreach ($toc in $intervals) {
+    if ($start -lt $toc.Start) {
+      $Range.SetRange($start, $toc.Start)
+      $snapshot = ([string]$Range.Text).Replace(([string][char]13 + [char]7), [string][char]13)
+      if ($snapshot.Length -ne $toc.Start - $start) { return $null }
+      $offset = $start
+      foreach ($line in $snapshot.Split([char]13)) {
+        $title = Normalize-TocTitle $line
+        if ($title -and $Titles.ContainsKey($title)) {
+          if (-not $candidates.ContainsKey($title)) { $candidates[$title] = [System.Collections.Generic.List[object]]::new() }
+          $candidates[$title].Add(@{ Start=$offset; End=$offset+$line.Length; Edge=$offset -eq $start -or $offset+$line.Length -eq $toc.Start })
+        }
+        $offset += $line.Length + 1
+      }
+    }
+    $start = [Math]::Max($start, $toc.End)
+  }
+  $positions = @{}
+  if ($candidates.Count -eq 0) { return $positions }
+  # Snapshot small table collections once. Range.Information(wdWithInTable)
+  # can trigger layout, so reserve it for atypical documents with many tables.
+  $tables = $Doc.Tables
+  $tableRanges = $null
+  if ($tables.Count -le 32) {
+    $tableRanges = @(foreach ($table in $tables) {
+      $r = $table.Range
+      @{ Start=[int]$r.Start; End=[int]$r.End }
+    })
+  }
+  foreach ($title in $candidates.Keys) {
+    foreach ($hit in $candidates[$title]) {
+      if ($Budget.ElapsedMilliseconds -gt 2500) { return $null }
+      # Boundary ranges may contain only part of a paragraph. Verify those
+      # with Find instead; never bookmark a substring or a misaligned range.
+      if ($hit.Edge) { return $null }
+      $inTable = $false
+      if ($null -ne $tableRanges) {
+        foreach ($r in $tableRanges) {
+          if ($hit.Start -lt $r.End -and $hit.End -gt $r.Start) { $inTable = $true; break }
+        }
+      }
+      if ($inTable) { continue }
+      # Include both paragraph boundaries to catch unexpected differences
+      # between the text snapshot and Word's character positions.
+      $Range.SetRange($hit.Start - 1, $hit.End + 1)
+      $full = [string]$Range.Text
+      if ($full -notmatch '^\r\a?([^\r\a]+)\r\a?$') { return $null }
+      $text = $Matches[1]
+      if ((Normalize-TocTitle $text) -ne $title) { return $null }
+      if ($null -eq $tableRanges) {
+        $Range.SetRange($hit.Start, $hit.Start)
+        if ($Range.Information(12)) { continue } # wdWithInTable
+      }
+      $positions[$title] = if ($positions.ContainsKey($title)) { $false } else {
+        @{ Start=$hit.Start; Text=$text }
+      }
+    }
+  }
+  return $positions
+}
+
+function Find-WordTocPositions {
+  param($Body, [int]$DocEnd, $Ranges, $Keys, $Budget)
+  $positions = @{}
+  $f = $body.Find
+  $f.ClearFormatting()
+  $f.Forward = $true
+  $f.Wrap = 0 # wdFindStop
+  $f.Format = $false
+  $f.MatchCase = $true
+  $f.MatchWholeWord = $false
+  $f.MatchWildcards = $false
+  $f.MatchSoundsLike = $false
+  $f.MatchAllWordForms = $false
+  foreach ($title in $keys.Keys) {
+    if ($Budget.ElapsedMilliseconds -gt 2500) { return $null }
+    $spellings = $keys[$title]
+    if ($spellings.Count -eq 0 -or $spellings.Count -gt 8) { continue }
+    $position = -1
+    $matchedText = $null
+    $ambiguous = $false
+    foreach ($line in $spellings) {
+      $needle = $line.Replace('^', '^^').Replace("`t", '^t').Replace("`v", '^l')
+      if (-not $needle -or $needle.Length -gt 255 -or $needle -match '[\p{Cc}]') { $ambiguous = $true; break }
+      $body.SetRange(0, $docEnd)
+      $f.Text = $needle
+      $prev = -1
+      while ($f.Execute()) {
+        if ($Budget.ElapsedMilliseconds -gt 2500) { return } # never repair a partially checked document
+        $pos = [int]$body.Start
+        if ($pos -le $prev) { $ambiguous = $true; break }
+        $prev = $pos
+        $next = $pos + 1
+        $insideToc = $false
+        foreach ($r in $ranges) {
+          if ($pos -ge $r.Start -and $pos -lt $r.End) {
+            $insideToc = $true
+            $next = $r.End
+            break
+          }
+        }
+        if (-not $insideToc) {
+          $p = $body.Paragraphs.Item(1).Range
+          $text = [string]$p.Text
+          if ((Normalize-TocTitle $text) -eq $title -and -not $p.Information(12)) {
+            $start = [int]$p.Start
+            $pEnd = [int]$p.End
+            $overlap = $false
+            foreach ($r in $ranges) {
+              if ($start -lt $r.End -and $pEnd -gt $r.Start) { $overlap = $true; break }
+            }
+            if (-not $overlap) {
+              if ($position -ge 0 -and $start -ne $position) { $ambiguous = $true; break }
+              $position = $start
+              $matchedText = $text
+            }
+          }
+        }
+        if ($next -ge $docEnd) { break }
+        $body.SetRange($next, $docEnd)
+      }
+      if ($ambiguous) { break }
+    }
+    if (-not $ambiguous -and $position -ge 0) { $positions[$title] = @{ Start=$position; Text=$matchedText } }
+  }
+  return $positions
+}
+
+function Repair-WordTocPageRefs {
+  param($Doc)
+  $tocs = $Doc.TablesOfContents
+  if ($tocs.Count -eq 0) { return }
+  $tocRanges = [System.Collections.Generic.List[object]]::new()
+  $entries = @{}
+  $keys = @{}
+  foreach ($toc in $tocs) {
+    $range = $toc.Range
+    $tocRanges.Add($range)
+    foreach ($row in (Get-WordTocPageRefs -Doc $Doc -Range $range)) {
+      if (-not $entries.ContainsKey($row.Name)) {
+        $entries[$row.Name] = $row
+      } elseif ($entries[$row.Name] -and $entries[$row.Name].Title -ne $row.Title) {
+        $entries[$row.Name] = $false # conflicting TOC rows cannot identify a target
+      }
+    }
+  }
+  if ($entries.Count -eq 0) { return }
+  $bookmarks = $Doc.Bookmarks
+  $existing = $null
+  if ($entries.Count -ge 12) {
+    # Broken TOCs often have many references and almost no bookmarks. In that
+    # case read the small name set once, including hidden _Toc bookmarks.
+    try {
+      $oldShowHidden = $bookmarks.ShowHidden
+      try {
+        $bookmarks.ShowHidden = $true
+        if ($bookmarks.Count -le 8) {
+          $existing = @{}
+          foreach ($mark in $bookmarks) { $existing[[string]$mark.Name] = $true }
+        }
+      } finally { $bookmarks.ShowHidden = $oldShowHidden }
+    } catch { $existing = $null }
+  }
+  foreach ($name in @($entries.Keys)) {
+    $row = $entries[$name]
+    if (-not $row -or ($null -ne $existing -and $existing.ContainsKey($name)) -or
+        ($null -eq $existing -and $bookmarks.Exists($name))) {
+      $entries.Remove($name)
+    } elseif (-not $keys.ContainsKey($row.Title)) {
+      $keys[$row.Title] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     }
   }
   if ($keys.Count -eq 0) { return }
 
-  # Abort (rather than match a partial scan) if the exporter cannot bound the
-  # work. Do not search other stories, tables, or the TOCs themselves.
-  if ([int]$Doc.Paragraphs.Count -gt 10000) { return }
+  $ranges = @(foreach ($r in $tocRanges) {
+    [PSCustomObject]@{ Start = [int]$r.Start; End = [int]$r.End }
+  })
+  $body = $Doc.Content
+  $docEnd = [int]$body.End
+  if ($docEnd -gt 4MB) { return }
+  $target = $body.Duplicate
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  foreach ($p in $Doc.Paragraphs) {
-    if ($sw.ElapsedMilliseconds -gt 8000) { return }
-    $range = $p.Range
-    $pos = [int]$range.Start
-    $end = [int]$range.End
-    $insideToc = $false
-    foreach ($r in $ranges) {
-      if ($pos -lt $r.End -and $end -gt $r.Start) { $insideToc = $true; break }
+  $positions = Get-WordTocPositions -Doc $Doc -Range $target -DocEnd $docEnd -Tocs $ranges -Titles $keys -Budget $sw
+  if ($null -eq $positions) {
+    # Some Word stories elide fields or hidden text. Fall back to native Find
+    # only for the original spellings of whole paragraphs in the snapshot.
+    foreach ($line in ([string]$body.Text -split '[\r\a]')) {
+      $title = Normalize-TocTitle $line
+      if ($title -and $keys.ContainsKey($title)) { [void]$keys[$title].Add($line.Trim()) }
     }
-    if ($insideToc) { continue }
-    if ($range.Information(12)) { continue } # wdWithInTable
-    $title = Normalize-TocTitle ([string]$range.Text)
-    if ($keys.ContainsKey($title)) {
-      $keys[$title] = if ($null -eq $keys[$title]) { $pos } else { -1 }
-    }
+    $positions = Find-WordTocPositions -Body $body -DocEnd $docEnd -Ranges $ranges -Keys $keys -Budget $sw
+    if ($null -eq $positions) { return }
   }
 
   $repairs = [System.Collections.Generic.List[object]]::new()
-  foreach ($name in $entries.Keys) {
-    $rows = $entries[$name]
-    $title = $rows[0].Title
-    if ($null -eq $keys[$title] -or $keys[$title] -lt 0 -or ($rows | Where-Object { $_.Title -ne $title })) { continue }
+  foreach ($row in $entries.Values) {
+    if (-not $row) { continue }
+    $hit = $positions[$row.Title]
+    if (-not $hit) { continue }
     try {
-      $pos = [int]$keys[$title]
-      $null = $Doc.Bookmarks.Add($name, $Doc.Range($pos, $pos))
-      $repairs.Add([PSCustomObject]@{ Name = $name; Level = $rows[0].Level })
+      $target.SetRange($hit.Start, $hit.Start)
+      $null = $bookmarks.Add($row.Name, $target)
+      $repairs.Add([PSCustomObject]@{ Start = $hit.Start; Text = $hit.Text; Level = $row.Level })
     } catch {}
   }
-  if ($repairs.Count -eq 0) { return }
-  $Doc.Repaginate()
-  # Word resolves PAGEREF when exporting after pagination. Calling Update()
-  # on a nested Word field can rebuild (and empty) the entire TOC.
+  # ExportAsFixedFormat paginates before resolving PAGEREF. Do not separately
+  # repaginate or update a nested field (which can rebuild the whole TOC).
   return $repairs
 }
 
@@ -285,25 +498,35 @@ function Get-WordHeadingAnchors {
   try { $docEnd = [int]$Doc.Content.End } catch { return ,@() }
   if ($docEnd -le 0) { return ,@() }
 
+  $pageHeight = 0.0
+  try { $pageHeight = [double]$Doc.PageSetup.PageHeight } catch {}
   $addAnchor = {
-    param($RangeObj, [int]$Lvl)
+    param($RangeObj, [int]$Lvl, $Repair)
     if ($raw.Count -ge $maxAnchors) { return $false }
     try {
-      $pos = [int]$RangeObj.Start
+      $pos = if ($Repair) { [int]$Repair.Start } else { [int]$RangeObj.Start }
       if ($seenPos.ContainsKey($pos)) { return $true }
-      $txt = [string]$RangeObj.Text
+      $txt = if ($Repair) { [string]$Repair.Text } else { [string]$RangeObj.Text }
       $txt = ($txt -replace "[\r\n\a\v\x00-\x1F]+", " ").Trim()
       if (-not $txt) { return $true }
       if ($txt.Length -gt 120) { $txt = $txt.Substring(0, 120) }
-      $ptRng = $RangeObj.Duplicate
-      $ptRng.Collapse(1) # wdCollapseStart
+      if ($Repair) {
+        $ptRng = $RangeObj
+        $ptRng.SetRange($pos, $pos)
+      } else {
+        $ptRng = $RangeObj.Duplicate
+        $ptRng.Collapse(1) # wdCollapseStart
+      }
       $pg = [int]$ptRng.Information(3) # wdActiveEndPageNumber
       $yPt = [double]$ptRng.Information(6) # wdVerticalPositionRelativeToPage
-      $pgH = 792.0
-      try {
-        $h = [double]$ptRng.PageSetup.PageHeight
-        if ($h -gt 1.0) { $pgH = $h }
-      } catch {}
+      $pgH = $pageHeight
+      if ($pgH -le 1.0 -or $pgH -ge 9999999) { # wdUndefined for mixed page heights
+        $pgH = 792.0
+        try {
+          $h = [double]$ptRng.PageSetup.PageHeight
+          if ($h -gt 1.0 -and $h -lt 9999999) { $pgH = $h }
+        } catch {}
+      }
       $yRatio = [Math]::Round([Math]::Min(1.0, [Math]::Max(0.0, $yPt / $pgH)), 4)
       $seenPos[$pos] = $true
       [void]$raw.Add([PSCustomObject]@{
@@ -348,7 +571,15 @@ function Get-WordHeadingAnchors {
     } catch {}
   }
 
-  if ($raw.Count -lt 2 -and $swA.ElapsedMilliseconds -lt 1200) {
+  if ($raw.Count -lt 2 -and $TocRepairs.Count -gt 0) {
+    $target = $Doc.Content
+    foreach ($repair in $TocRepairs) {
+      try {
+        if (-not (& $addAnchor $target ([int]$repair.Level) $repair)) { break }
+      } catch {}
+    }
+  }
+  elseif ($raw.Count -lt 2 -and $swA.ElapsedMilliseconds -lt 1200) {
     try {
       $pCount = [int]$Doc.Paragraphs.Count
       if ($pCount -le 400) {
@@ -364,15 +595,6 @@ function Get-WordHeadingAnchors {
         }
       }
     } catch {}
-  }
-
-  if ($raw.Count -eq 0) {
-    foreach ($repair in $TocRepairs) {
-      try {
-        $target = $Doc.Bookmarks.Item($repair.Name).Range.Paragraphs.Item(1).Range
-        if (-not (& $addAnchor $target ([int]$repair.Level))) { break }
-      } catch {}
-    }
   }
 
   $swA.Stop()
@@ -508,11 +730,14 @@ function Invoke-OfficeComExport {
     $script:OpenMs = [Math]::Round($swOpen.Elapsed.TotalMilliseconds, 1)
 
     $swExp = [System.Diagnostics.Stopwatch]::StartNew()
+    $script:TocRepairMs = 0.0
     if ($Kind -eq 1) {
       $tocRepairs = @()
       if ([IO.Path]::GetExtension($SrcPath).ToLowerInvariant() -in @('.doc', '.docx')) {
         # Opened read-only above; the temporary repairs are never saved back.
+        $swToc = [Diagnostics.Stopwatch]::StartNew()
         try { $tocRepairs = @(Repair-WordTocPageRefs -Doc $doc) } catch {}
+        $script:TocRepairMs = [Math]::Round($swToc.Elapsed.TotalMilliseconds, 1)
       }
       [int]$itemVal = if ($WithMarkup) { 7 } else { 0 }
       $desiredTag = if ($WithMarkup) { 'print_markup' } else { 'print_fast' }
@@ -540,6 +765,16 @@ function Invoke-OfficeComExport {
     $swExp.Stop()
     $script:ExportMs = [Math]::Round($swExp.Elapsed.TotalMilliseconds, 1)
 
+    $published = $false
+    if ($PreviewEarly -and $Action -eq 'export_pdf' -and $Kind -eq 1 -and
+        $ProgId -eq 'Word.Application' -and $script:ExportModeTag -ne 'save_as2') {
+      # ExportAsFixedFormat has closed the PDF. Publish it before optional
+      # anchor extraction and COM teardown; SaveAs2 still needs Doc.Close.
+      Atomic-MoveFile -TempPath $tmpDest -DestPath $DestPath
+      $published = $true
+      Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'pdf_published'; backend = 'word' })
+    }
+
     if ($Kind -eq 1) {
       try {
         $script:DocAnchors = Get-WordHeadingAnchors -Doc $doc -TocRepairs $tocRepairs
@@ -548,14 +783,14 @@ function Invoke-OfficeComExport {
       }
     }
 
-    # Close document BEFORE moving $tmpDest because SaveAs2 switches the active open handle onto $tmpDest
+    # Close before moving an unpublished file: SaveAs2 can keep it open.
     if ($null -ne $doc) {
       try { $doc.Close(0) } catch {}
       try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) } catch {}
       $doc = $null
     }
 
-    Atomic-MoveFile -TempPath $tmpDest -DestPath $DestPath
+    if (-not $published) { Atomic-MoveFile -TempPath $tmpDest -DestPath $DestPath }
   }
   finally {
     if ($null -ne $doc) {
@@ -1062,6 +1297,7 @@ try {
       word_ms = $wordMs
       open_ms = $script:OpenMs
       export_ms = $script:ExportMs
+      toc_repair_ms = $script:TocRepairMs
       anchors_ms = $script:AnchorsMs
       anchors = $script:DocAnchors
       load_ms = $loadMs

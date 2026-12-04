@@ -49,12 +49,15 @@ function Text:layer(index)
   return layer
 end
 function Text:open_source()
-  if self.tried or not self.path then return end
+  if self.tried or not self.path or self.closed then return end
   self.tried = true
   local ok, source = pcall(function()
     return require("plugins.doclens.pdf_text").open(self.path, self.opts)
   end)
-  if ok and source then self.source, self.backend = source, source.backend end
+  if ok and source then
+    if self.closed then source:close()
+    else self.source, self.backend = source, source.backend end
+  end
 end
 function Text:fetch(index)
   local layer = self:layer(index)
@@ -72,6 +75,7 @@ end
 -- A serialized worker prioritizes viewport pages over search and slices the work.
 function Text:start_worker()
   if self.worker or not self.path or self.closed then return end
+  if self.opts and self.opts.can_start and not self.opts.can_start() then return end
   self.worker = true
   core.add_thread(function()
     while not self.closed do
@@ -106,7 +110,7 @@ function Text:start_worker()
   end)
 end
 function Text:visible(indices)
-  if self.tried and not self.backend then return end
+  if self.tried and not self.backend and not self.worker then return end
   for _, index in ipairs(indices) do
     if not self:layer(index) then self.queue[index] = true end
   end

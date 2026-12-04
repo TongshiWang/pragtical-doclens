@@ -35,7 +35,10 @@ local function find_programs(name, explicit)
   if explicit then return is_file(explicit) and {explicit} or {} end
   name = "/" .. name .. (WINDOWS and ".exe" or "")
   local paths, seen = {}, {}
+  local probes = 0
   for dir in path_dirs() do
+    probes = probes + 1
+    if probes % 8 == 0 then pause(0) end
     dir = dir:gsub('^"(.*)"$', "%1")
     local path = dir .. name
     local key = WINDOWS and path:lower() or path
@@ -152,7 +155,7 @@ local function load_library(path)
   return api
 end
 
-local function find_pdfium(explicit)
+local function discover_pdfium(explicit)
   if not ensure_ffi() then return nil end
   if explicit then
     return absolute(explicit) and is_file(explicit) and load_library(explicit) or nil
@@ -171,7 +174,10 @@ local function find_pdfium(explicit)
   local program_files = os.getenv("ProgramFiles")
   local api = program_files and in_dir(program_files .. "/LibreOffice/program", "pdfiumlo.dll")
   if api then return api end
+  local probes = 0
   for dir in path_dirs() do
+    probes = probes + 1
+    if probes % 8 == 0 then pause(0) end
     dir = dir:gsub('^"(.*)"$', "%1")
     api = in_dir(dir, "pdfium.dll") or in_dir(dir, "pdfiumlo.dll")
     if api then return api end
@@ -187,6 +193,18 @@ local function find_pdfium(explicit)
       end
     end
   end
+end
+
+local discovered_api, discovered_path, discovery_time
+local function find_pdfium(explicit)
+  if explicit then return discover_pdfium(explicit) end
+  local path = os.getenv("PATH") or ""
+  if discovered_path == path and (discovered_api or system.get_time() - discovery_time < 10) then
+    return discovered_api
+  end
+  local api = discover_pdfium()
+  discovered_api, discovered_path, discovery_time = api, path, system.get_time()
+  return api
 end
 
 local function open_document(ctx)
@@ -213,7 +231,9 @@ local function open_document(ctx)
   end
   file:close(); ctx.source_file = nil
   if total ~= size then return nil end
-  local bytes = table.concat(parts)
+  local bytes = #parts == 1 and parts[1] or table.concat(parts)
+  pause(0)
+  if ctx.closed then return nil end
   local doc = ctx.pdfium.FPDF_LoadMemDocument(bytes, #bytes, nil)
   if doc == nil then return nil end
   ctx.bytes, ctx.doc = bytes, doc
@@ -229,13 +249,19 @@ local function extract_pdfium(ctx, index)
   local api = ctx.pdfium
   local doc = open_document(ctx)
   if not doc then return nil, "PDFium could not open the PDF" end
+  pause(0)
+  if ctx.closed then return nil, "closed" end
   if index > api.FPDF_GetPageCount(doc) then return nil, "page out of range" end
   local page = api.FPDF_LoadPage(doc, index - 1)
   if page == nil then return nil, "PDFium could not load the page" end
   ctx.native_page = page
+  pause(0)
+  if ctx.closed then return nil, "closed" end
   local text = api.FPDFText_LoadPage(page)
   if text == nil then return nil, "PDFium could not read the page text" end
   ctx.native_text = text
+  pause(0)
+  if ctx.closed then return nil, "closed" end
   local count = api.FPDFText_CountChars(text)
   if count < 0 then return nil, "PDFium could not count the page characters" end
 
@@ -259,7 +285,7 @@ local function extract_pdfium(ctx, index)
       units[#units + 1] = unit
     end
     last_cr = cp == 13
-    if i % 512 == 511 then
+    if i % 192 == 191 then
       pause(0)
       if ctx.closed then return nil, "closed" end
     end
@@ -495,9 +521,15 @@ function Context:page(index)
   local ok, page, err = pcall(function()
     local result, reason = extract(self, self.backend, index)
     if not result and reason ~= "page out of range" and not self.closed and self.allow_fallback
-      and self.backend == "pdfium" and self.cli then
-      result, reason = extract(self, "pdftotext", index)
-      if result then self.backend = "pdftotext" end
+      and self.backend == "pdfium" then
+      if not self.cli_paths then
+        self.cli_paths = find_programs("pdftotext", self.cli_override)
+        self.cli = self.cli_paths[1]
+      end
+      if self.cli and not self.closed then
+        result, reason = extract(self, "pdftotext", index)
+        if result then self.backend = "pdftotext" end
+      end
     end
     return result, reason
   end)
@@ -523,18 +555,21 @@ function pdf_text.open(pdf_path, options)
   options = options or {}
   local mode = options.backend or "auto"
   local api, cli_paths
+  local cli_override = options.pdftotext_path or os.getenv("DOCLENS_PDFTOTEXT_PATH")
   if mode == "auto" or mode == "pdfium" then
     api = find_pdfium(options.pdfium_path or os.getenv("DOCLENS_PDFIUM_PATH"))
+    pause(0) -- isolate DLL load/initialization from any PDF or CLI work
   end
-  if mode == "auto" or mode == "pdftotext" then
-    cli_paths = find_programs("pdftotext", options.pdftotext_path or os.getenv("DOCLENS_PDFTOTEXT_PATH"))
+  if (mode == "auto" and not api) or mode == "pdftotext" then
+    cli_paths = find_programs("pdftotext", cli_override)
   end
   local cli = cli_paths and cli_paths[1]
   return setmetatable({
     path = pdf_path, cache_dir = options.cache_dir,
     signature = type(options.signature) == "string" and options.signature or nil,
     backend = api and "pdfium" or cli and "pdftotext" or nil,
-    pdfium = api, cli = cli, cli_paths = cli_paths, cli_index = 1, allow_fallback = mode == "auto",
+    pdfium = api, cli = cli, cli_paths = cli_paths, cli_index = 1, cli_override = cli_override,
+    allow_fallback = mode == "auto",
   }, Context)
 end
 
