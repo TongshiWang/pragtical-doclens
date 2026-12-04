@@ -97,6 +97,7 @@ end
 
 local exact_zh = {
   ["Pan"] = "拖动", ["Select Text"] = "选字", ["Fullscreen"] = "全屏", ["Exit Fullscreen"] = "退出全屏",
+  ["Exporting full document…"] = "完整文档导出中…",
   ["Find in document"] = "在文档中查找", ["PDF text unavailable — install PDFium or pdftotext"] = "无 PDF 文本提取器，请安装 PDFium 或 pdftotext",
 }
 local function tr(s)
@@ -351,11 +352,12 @@ function DocLensView:dispose()
   self.hd_rerender_inflight = false
   self.loading = false
   self.bg_rendering = false
+  self:cancel_exact_preload()
   self:cancel_active_tasks()
   self:release_all_canvases()
   unregister_active_view(self)
   exact_backend.release_cache_dir(self.path)
-  if self.exact_pdf_path then
+  if self.exact_pdf_path and not self._exact_slice_only then
     local still_used = false
     local target = common.normalize_path(self.exact_pdf_path)
     if PLATFORM == "Windows" then target = safe_lower(target) end
@@ -396,15 +398,20 @@ function DocLensView:close_exact_text()
   self._pan_button, self._pan_space = nil, nil
 end
 
+function DocLensView:exact_text_signature()
+  return table.concat({tostring(self.signature), tostring(self.exact_backend_used),
+    tostring(exact_backend.quick_stat_sig(self.exact_pdf_path or "")),
+    self.show_revisions and "markup" or "plain"}, ":")
+end
+
 function DocLensView:ensure_exact_text()
   if self.mode ~= "exact" or not self.exact_ready then return end
   if not self.exact_text then
     local cfg = self:get_config()
-    self.exact_text = ExactText.new(self, tr, self.exact_pdf_path, {
+    local path = not self._exact_slice_only and self.exact_pdf_path or nil
+    self.exact_text = ExactText.new(self, tr, path, {
       cache_dir = exact_backend.cache_dir_for(self.path),
-      signature = table.concat({tostring(self.signature), tostring(self.exact_backend_used),
-        tostring(exact_backend.quick_stat_sig(self.exact_pdf_path or "")),
-        self.show_revisions and "markup" or "plain"}, ":"),
+      signature = path and self:exact_text_signature(),
       pdfium_path = cfg.pdfium_path,
       -- Explicit requests can bypass idle, but never the first real frame.
       can_start = function() return self._exact_text_presented end,
@@ -416,6 +423,7 @@ end
 local EXACT_TEXT_IDLE = 0.35
 
 function DocLensView:update_exact_text()
+  if self._exact_slice_only then return end
   if self.exact_text then
     self.exact_text:visible(self:get_visible_page_indices())
     return
@@ -635,40 +643,49 @@ function DocLensView:get_reading_heading_positions()
       break
     end
   end
-  if not has_headings and self.exact_anchors and #self.exact_anchors > 0 then
-    -- A repaired TOC can anchor titles that were ordinary paragraphs in the
-    -- original DOCX. Require complete, unique paragraph text; never use a
-    -- chapter-number prefix or a clipped fragment of a TOC row.
+  do
+    -- Broken TOCs can refer to ordinary paragraphs. On a cold switch use
+    -- the parser's TOC titles, before the repaired PDF anchors exist.
     local candidates, seen = {}, {}
-    for _, anchor in ipairs(self.exact_anchors) do
-      local key = normalize_anchor_text(anchor.text)
-      if key ~= "" then candidates[key] = anchor end
+    local anchors = self.exact_anchors
+    for _, title in ipairs(self.reading_toc_titles or {}) do
+      local key = normalize_anchor_text(title)
+      if key ~= "" then candidates[key] = {text = title} end
     end
-    local virtual = mv.layout and mv.layout.virtualized and mv.virtual_metrics
-    local y = 0
-    for i, block in ipairs(mv.blocks) do
-      local key = block.type == "paragraph" and normalize_anchor_text(block.text)
-      if key and candidates[key] then seen[key] = seen[key] == nil and y or false end
-      if virtual then y = y + ((virtual.steps and virtual.steps[i]) or virtual.estimate or 48) end
+    for _, anchor in ipairs(anchors or {}) do
+      local title = anchor.text or anchor.title
+      local key = normalize_anchor_text(title)
+      if key ~= "" then candidates[key] = {text = title, level = anchor.level} end
     end
-    if not virtual then
-      local lines = {}
-      for _, cmd in ipairs(mv.layout and mv.layout.commands or {}) do
-        if cmd.type == "text" and cmd.fragments then
-          local parts = {}
-          for _, frag in ipairs(cmd.fragments) do parts[#parts + 1] = frag.text or "" end
-          local key = normalize_anchor_text(table.concat(parts))
-          if seen[key] then lines[key] = lines[key] == nil and (cmd.y or 0) or false end
+    if next(candidates) then
+      local virtual = mv.layout and mv.layout.virtualized and mv.virtual_metrics
+      local y = 0
+      for i, block in ipairs(mv.blocks) do
+        local key = block.type == "paragraph" and normalize_anchor_text(block.text)
+        if key and candidates[key] then seen[key] = seen[key] == nil and y or false end
+        if virtual then y = y + ((virtual.steps and virtual.steps[i]) or virtual.estimate or 48) end
+      end
+      if not virtual then
+        local lines = {}
+        for _, cmd in ipairs(mv.layout and mv.layout.commands or {}) do
+          if cmd.type == "text" and cmd.fragments then
+            local parts = {}
+            for _, frag in ipairs(cmd.fragments) do parts[#parts + 1] = frag.text or "" end
+            local key = normalize_anchor_text(table.concat(parts))
+            if seen[key] then lines[key] = lines[key] == nil and (cmd.y or 0) or false end
+          end
+        end
+        seen = lines
+      end
+      for key, pos in pairs(seen) do
+        if pos then
+          headings[#headings + 1] = { level = candidates[key].level or 1, text = candidates[key].text,
+            norm = key, y = pos, exact_title = true }
         end
       end
-      seen = lines
     end
-    for key, pos in pairs(seen) do
-      if pos then
-        headings[#headings + 1] = { level = candidates[key].level or 1, text = candidates[key].text,
-          norm = key, y = pos, exact_title = true }
-      end
-    end
+  end
+  if not has_headings then
     table.sort(headings, function(a, b) return a.y < b.y end)
     return headings, md_max_y
   end
@@ -768,6 +785,7 @@ function DocLensView:get_reading_heading_positions()
     end
   end
 
+  table.sort(headings, function(a, b) return a.y < b.y end)
   return headings, md_max_y
 end
 
@@ -876,6 +894,12 @@ function DocLensView:capture_scroll_sync()
       local headings, r_max = self:get_reading_heading_positions()
       state.reading_headings = headings
       state.reading_max_y = r_max
+      if sy > 1 then
+        for _, h in ipairs(headings) do
+          if h.y > sy + 8 * SCALE then break end
+          state.focus_heading = h.text
+        end
+      end
     end
   elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     local sy = self.scroll and (self.scroll.to.y or self.scroll.y) or 0
@@ -1079,6 +1103,7 @@ function DocLensView:parse_and_mount_ooxml(archive_path, parser_mod, marker_xml,
   self.unzip_dir = unzip_dir
   self.parse_stats = parsed.stats
   self.outline = parsed.outline or {}
+  self.reading_toc_titles = parsed.toc_titles
   self:attach_markdown(parsed.markdown, unzip_dir)
   self.reading_ready = true
   return true
@@ -1544,14 +1569,12 @@ function DocLensView:describe_progress_stage(stage)
 end
 
 function DocLensView:schedule_viewport_render(immediate)
-  if self.mode ~= "exact" or not self.exact_ready or not self.exact_pdf_path then
-    return
-  end
+  if self.mode ~= "exact" or self._exact_slice_only or not self.exact_ready or not self.exact_pdf_path then return end
   if immediate then
-    self.viewport_render_due = 0
     self:dispatch_viewport_render()
   else
     self.viewport_render_due = system.get_time() + 0.04
+    if core.request_update then core.request_update(0.04) else core.redraw = true end
   end
 end
 
@@ -1615,6 +1638,7 @@ end
 
 function DocLensView:dispatch_viewport_render()
   self.viewport_render_due = nil
+  if self._exact_slice_only then return end -- The slice has its own page indices and raster request.
   if self.mode ~= "exact" or not self.exact_ready or not self.exact_pdf_path or #self.exact_pages == 0 then
     return
   end
@@ -1750,9 +1774,112 @@ function DocLensView:dispatch_viewport_render()
   self:schedule_neighbor_prefetch(vstart, vend, lgen)
 end
 
+function DocLensView:show_exact_slice(meta, render_scale)
+  self._exact_slice_only = meta
+  self.exact_pdf_path = meta.pdf_path
+  self.exact_backend_used, self.exact_cache_hit = meta.backend, false
+  self:init_exact_placeholders(meta, render_scale)
+  self.exact_ready, self.loading, self.bg_rendering = true, false, false
+  self.progress_indeterminate = false
+  self.pending_scroll_sync, self.pending_scroll_ratio = nil, nil
+
+  local page = self.exact_pages[meta.target_page]
+  local _, _, _, h = self:get_content_bounds()
+  local offset = math.max(0, common.clamp(meta.target_y_ratio or 0, 0, 1) * page.target_h - h * .2)
+  self.scroll.to.y = meta.target_page == 1 and offset or page.y_offset + offset
+  self:clamp_scroll_position()
+  self.scroll.y = self.scroll.to.y
+  self:update_current_page()
+  self:update_scrollbar()
+
+  local local_page = meta.target_page - meta.slice_from + 1
+  local gen = self.load_generation
+  self.active_render_handle = exact_backend.render_pages(meta.pdf_path, self.path, {
+    pages = {local_page, 3 - local_page}, scale = render_scale, preview_slice = true,
+    on_page = function(ev)
+      if self.load_generation == gen and self._exact_slice_only == meta then
+        self:attach_page_image(meta.slice_from + ev.page - 1, ev.path, false)
+        core.redraw = true
+      end
+    end,
+  }, function()
+    if self.load_generation == gen and self._exact_slice_only == meta then self.active_render_handle = nil end
+  end)
+  core.redraw = true
+end
+
+function DocLensView:promote_exact_slice(meta, render_scale)
+  local slice = self._exact_slice_only
+  local pending = self.active_render_handle
+  self.active_render_handle = nil
+  if pending then pending:cancel() end
+  local _, _, vw, vh = self:get_content_bounds()
+  local function relative_position(x, y)
+    local pivot = y + vh * .35
+    local page = self.exact_pages[1]
+    for _, p in ipairs(self.exact_pages) do
+      if p.y_offset > pivot then break end
+      page = p
+    end
+    return {index = page.index, x = (x + vw*.5 - page.x_offset) / page.target_w,
+      y = (pivot - page.y_offset) / page.target_h}
+  end
+  local current = relative_position(self.scroll.x, self.scroll.y)
+  local destination = relative_position(self.scroll.to.x, self.scroll.to.y)
+  self.exact_pdf_path = meta.pdf_path
+  self.exact_backend_used = meta.backend
+  self._exact_slice_only = nil
+
+  if #meta.page_sizes == #self.exact_pages
+      and (meta.export_mode == "print_fast" or meta.export_mode == "print_markup") then
+    -- These records may be on screen now. Keep decoded and scaled canvases;
+    -- their temporary PNG paths must not survive past the source change.
+    for i, p in ipairs(self.exact_pages) do
+      local size = meta.page_sizes[i]
+      p.png_path = nil
+      p.pdf_w = math.max(100, tonumber(size.w) or 612)
+      p.pdf_h = math.max(100, tonumber(size.h) or 792)
+      p.orig_w = math.max(120, common.round(p.pdf_w * render_scale))
+      p.orig_h = math.max(120, common.round(p.pdf_h * render_scale))
+    end
+    self:layout_exact_pages()
+  else
+    -- A converter fallback or pagination mismatch must not reuse rasters.
+    self:release_all_canvases()
+    self:init_exact_placeholders(meta, render_scale)
+  end
+  local function restore(pos)
+    local page = self.exact_pages[math.min(pos.index, #self.exact_pages)]
+    return page.x_offset + pos.x*page.target_w - vw*.5, page.y_offset + pos.y*page.target_h - vh*.35
+  end
+  self.scroll.x, self.scroll.y = restore(current)
+  self.scroll.to.x, self.scroll.to.y = restore(destination)
+  self:clamp_scroll_position()
+  self.scroll.x = common.clamp(self.scroll.x, 0, math.max(0, self.exact_content_w - vw))
+  self.scroll.y = common.clamp(self.scroll.y, 0, math.max(0, self.exact_content_h - vh))
+  self._last_vp_scroll_y, self._last_vp_scroll_to_y = self.scroll.y, self.scroll.to.y
+  self:update_current_page()
+  self:update_scrollbar()
+  if self.exact_text then
+    self.exact_text.path = self.exact_pdf_path
+    self.exact_text.opts.signature = self:exact_text_signature()
+    if self.exact_text.find.open then self.exact_text:reset_index() end
+  end
+  self:schedule_viewport_render(true)
+  core.redraw = true
+end
+
+local function export_focus(sync)
+  if not sync then return {} end
+  return {focus_heading = sync.focus_heading, focus_ratio = sync.ratio,
+    focus_page = sync.exact_page, focus_y_ratio = sync.exact_page_ratio}
+end
+
 function DocLensView:load_exact_mode(force)
   self:close_exact_text()
   self:cancel_active_tasks()
+  self:release_all_canvases()
+  self._exact_slice_only = nil
   local gen = self.load_generation + 1
   self.load_generation = gen
   self.error_message = nil
@@ -1824,6 +1951,7 @@ function DocLensView:load_exact_mode(force)
     backend = cfg.exact_backend or "auto",
     force = force,
     include_markup = self.show_revisions == true,
+    focus = not self._restored_scroll_y and export_focus(self.pending_scroll_sync) or nil,
     on_progress = function(ev)
       if self.load_generation ~= gen then return end
       if ev.stage then self.progress_stage = ev.stage end
@@ -1836,6 +1964,14 @@ function DocLensView:load_exact_mode(force)
     end,
     on_preview = function(meta)
       if self.load_generation ~= gen or self.mode ~= "exact" then return end
+      if meta.slice_from then
+        self:show_exact_slice(meta, render_scale)
+        return
+      elseif self._exact_slice_only then
+        self:promote_exact_slice(meta, render_scale)
+        preview_shown = true
+        return
+      end
       local pending = not self._restored_scroll_y and self.pending_scroll_sync
       preview_shown = show_pdf(meta)
       if preview_shown and pending and pending.from == "reading" and pending.reading_y then
@@ -1864,8 +2000,19 @@ function DocLensView:load_exact_mode(force)
       end
       core.redraw = true
     elseif meta then
-      show_pdf(meta)
+      if self._exact_slice_only then
+        self:promote_exact_slice(meta, render_scale)
+        self.exact_anchors = meta.anchors or {}
+      else
+        show_pdf(meta)
+      end
     else
+      if self._exact_slice_only then
+        self:close_exact_text()
+        self:cancel_active_tasks()
+        self:release_all_canvases()
+        self._exact_slice_only, self.exact_pdf_path, self.exact_ready = nil, nil, false
+      end
       self.loading = false
       self.bg_rendering = false
       self.progress_indeterminate = false
@@ -1877,6 +2024,7 @@ function DocLensView:load_exact_mode(force)
   if not completed_sync and self.load_generation == gen then
     self.active_export_handle = h
   end
+  self:cancel_exact_preload()
 end
 
 local function is_office_lock_file(path)
@@ -1956,9 +2104,17 @@ function DocLensView:set_mode(target_mode)
   self.pending_scroll_ratio = self.pending_scroll_sync.ratio
   -- A pixel offset belongs to its original layout, not the newly selected mode.
   self._restored_scroll_y = nil
+  self._exact_preload_idle_token = nil
   if target_mode == "reading" then
     self:close_exact_text()
     self:leave_fullscreen()
+    if self._exact_slice_only or not self.exact_ready then
+      self.load_generation = self.load_generation + 1
+      self:cancel_active_tasks()
+      self:release_all_canvases()
+      self.exact_ready = false
+      self._exact_slice_only = nil
+    end
   end
   self.mode = target_mode
   if self.on_mode_changed then
@@ -1992,6 +2148,7 @@ end
 
 function DocLensView:toggle_revisions()
   if self.is_pdf or self.is_presentation then return end
+  self:cancel_exact_preload()
   if self.mode == "reading" and self.reading_ready and self.md_view
      and not self._restored_scroll_y and not self.pending_scroll_sync then
     self.pending_scroll_sync = self:capture_scroll_sync()
@@ -2005,6 +2162,7 @@ function DocLensView:toggle_revisions()
     if parsed then
       self.parse_stats = parsed.stats
       self.outline = parsed.outline or {}
+      self.reading_toc_titles = parsed.toc_titles
       self:attach_markdown(parsed.markdown, self.unzip_dir)
       if self.mode == "reading" and self.pending_scroll_sync and self.md_view and self.md_view:is_ready() then
         self:apply_scroll_sync(self.pending_scroll_sync)
@@ -2028,6 +2186,7 @@ function DocLensView:toggle_revisions()
 end
 
 function DocLensView:reload(force)
+  self:cancel_exact_preload()
   if not self._restored_scroll_y and not self.pending_scroll_sync then
     local has_pos = (self.mode == "reading" and self.reading_ready and self.md_view)
       or (self.mode == "exact" and self.exact_ready and #self.exact_pages > 0)
@@ -2152,7 +2311,7 @@ function DocLensView:ensure_page_scaled(p)
   local src_w = use_hd and p.hd_w or base_w
   local src_h = use_hd and p.hd_h or base_h
 
-  if self.exact_pdf_path and not self.bg_rendering and tw > src_w * 1.15 and src_w < 3100 and not self.hd_rerender_inflight then
+  if not self._exact_slice_only and self.exact_pdf_path and not self.bg_rendering and tw > src_w * 1.15 and src_w < 3100 and not self.hd_rerender_inflight then
     self.hd_rerender_due = self.hd_rerender_due or (system.get_time() + 0.18)
   end
 
@@ -2173,7 +2332,8 @@ end
 
 function DocLensView:trigger_hd_rerender()
   self.hd_rerender_due = nil
-  if self.mode ~= "exact" or not self.exact_pdf_path or self.bg_rendering or self.hd_rerender_inflight then
+  if self.mode ~= "exact" or self._exact_slice_only or not self.exact_pdf_path
+      or self.bg_rendering or self.hd_rerender_inflight then
     return
   end
   local vis = self:get_visible_page_indices()
@@ -2458,6 +2618,96 @@ local function draw_pill_buttons(buttons, hovered_id)
   end
 end
 
+local EXACT_PRELOAD_IDLE = 1.25
+
+function DocLensView:cancel_exact_preload()
+  self._exact_preload_idle_token = nil
+  self._exact_preload_attempt = nil
+  for _, key in ipairs({"_exact_preload_handle", "_exact_preload_render_handle"}) do
+    local handle = self[key]
+    self[key] = nil
+    if handle then handle:cancel() end
+  end
+end
+
+function DocLensView:can_preload_exact()
+  local cfg = self:get_config()
+  return cfg.preload_exact_in_reading ~= false and cfg.enabled ~= false and not self._disposed
+    and core.active_view == self and self.mode == "reading" and not self.deferred_load
+    and not self.loading and not self.error_message and not self._restored_scroll_y
+    and self.reading_ready and self.md_view and self.md_view:is_ready()
+    and not self.is_pdf and self.kind ~= nil and self.signature
+    and common.basename(self.path):sub(1, 2) ~= "~$"
+end
+
+function DocLensView:preload_exact_tiles(meta, token)
+  -- A hot switch should not have to wait for WinRT startup or the first
+  -- raster. Prime at most two ordinary cache tiles, at worker low priority.
+  if not self:can_preload_exact() or self._exact_preload_attempt ~= token then return end
+  local sync = self:capture_scroll_sync()
+  local page = common.clamp(math.floor(1.5 + sync.ratio * (meta.page_count - 1)), 1, meta.page_count)
+  if sync.focus_heading then
+    local title = normalize_anchor_text(sync.focus_heading)
+    for _, anchor in ipairs(meta.anchors or {}) do
+      if normalize_anchor_text(anchor.text) == title then page = anchor.page; break end
+    end
+  end
+  local pages = {page}
+  if meta.page_count > 1 then pages[2] = page < meta.page_count and page + 1 or page - 1 end
+  local done = false
+  local h = exact_backend.render_pages(meta.pdf_path, self.path, {
+    pages = pages, priority = "low", quiet = true, signature = self.signature,
+    scale = tonumber(self:get_config().render_scale) or 1.5,
+    include_markup = meta.include_markup,
+  }, function()
+    done = true
+    if self._exact_preload_attempt == token then
+      self._exact_preload_render_handle = nil
+      self._exact_preload_handle = nil
+    end
+  end)
+  if not done then self._exact_preload_render_handle = h end
+  return not done
+end
+
+function DocLensView:schedule_exact_preload()
+  if self._exact_preload_idle_token or self._exact_preload_attempt or not self:can_preload_exact() then return end
+  local token = {}
+  self._exact_preload_idle_token = token
+  core.add_thread(function()
+    local stable_since = system.get_time()
+    local x, y, tx, ty
+    -- Check focus even when Pragtical has stopped updating this tab.
+    while self._exact_preload_idle_token == token and self:can_preload_exact() do
+      local s = self.md_view.scroll
+      local now = system.get_time()
+      if x ~= s.x or y ~= s.y or tx ~= s.to.x or ty ~= s.to.y
+          or math.abs(s.x - s.to.x) > .5 or math.abs(s.y - s.to.y) > .5 then
+        x, y, tx, ty, stable_since = s.x, s.y, s.to.x, s.to.y, now
+      elseif now - stable_since >= EXACT_PRELOAD_IDLE then
+        self._exact_preload_attempt = token
+        local h, err = exact_backend.preload_pdf(self.path, {
+          backend = self:get_config().exact_backend or "auto",
+          include_markup = self.show_revisions == true,
+          signature = self.signature,
+        }, function(meta)
+          if self._exact_preload_attempt ~= token then return end
+          if not meta or not self:preload_exact_tiles(meta, token) then self._exact_preload_handle = nil end
+        end)
+        if err ~= "busy" then
+          self._exact_preload_handle = h
+          break
+        end
+        -- Do not queue an Office job while another document owns the slot.
+        self._exact_preload_attempt = nil
+        stable_since = now - EXACT_PRELOAD_IDLE + .25
+      end
+      coroutine.yield(.08)
+    end
+    if self._exact_preload_idle_token == token then self._exact_preload_idle_token = nil end
+  end)
+end
+
 function DocLensView:update()
   DocLensView.super.update(self)
   if self.deferred_load then
@@ -2511,6 +2761,7 @@ function DocLensView:update()
       elseif self.pending_scroll_ratio then
         self:apply_scroll_ratio(self.pending_scroll_ratio)
       end
+      if is_active then self:schedule_exact_preload() end
     end
   elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
     local prev_w = self._last_exact_layout_w
@@ -2550,8 +2801,15 @@ function DocLensView:update()
       self._last_vp_scroll_to_y = sty
       self:schedule_viewport_render(false)
     end
-    if self.viewport_render_due and system.get_time() >= self.viewport_render_due then
-      self:dispatch_viewport_render()
+    if self.viewport_render_due then
+      local delay = self.viewport_render_due - system.get_time()
+      if delay <= 0 then
+        self:dispatch_viewport_render()
+      elseif core.request_update then
+        core.request_update(delay)
+      else
+        core.redraw = true
+      end
     end
     if is_active then self:update_exact_text() end
   end
@@ -2652,7 +2910,9 @@ function DocLensView:draw_toolbar()
   draw_pill_buttons(self.toolbar_buttons, self.hovered_btn_id)
 
   local info_text
-  if self.bg_rendering and self.exact_ready then
+  if self._exact_slice_only then
+    info_text = tr("Exporting full document…")
+  elseif self.bg_rendering and self.exact_ready then
     local tot = (self.progress_total or 0) > 0 and self.progress_total or #self.exact_pages
     info_text = string.format("%d / %d  (%s %d%%)", self.current_page or 1, tot, tr("Rendering page"), common.round(self.display_progress or 0))
   elseif self.mode == "exact" and self.exact_ready and #self.exact_pages > 0 then
@@ -2802,7 +3062,7 @@ end
 function DocLensView:draw_exact_pages()
   local bx, by, bw, bh = self:get_content_bounds()
   core.push_clip_rect(bx, by, bw, bh)
-  local saw_missing, visible_drawn, visible_missing = false, false, false
+  local visible_drawn, visible_missing = false, false
 
   for _, p in ipairs(self.exact_pages) do
     local tw = p.target_w or p.orig_w
@@ -2824,7 +3084,6 @@ function DocLensView:draw_exact_pages()
         renderer.draw_canvas(scaled, draw_x, draw_y)
         if self.exact_text then self.exact_text:draw_page(p.index, draw_x, draw_y, tw, th) end
       else
-        saw_missing = true
         local ph = string.format("%s %d / %d", tr("Rendering page"), p.index, #self.exact_pages)
         common.draw_text(style.font, { 120, 126, 136, 255 }, ph, "center", draw_x, draw_y, tw, th)
       end
@@ -2836,10 +3095,11 @@ function DocLensView:draw_exact_pages()
   local was_drawn = self._exact_text_viewport_drawn
   self._exact_text_viewport_drawn = visible_drawn and not visible_missing
   self._exact_text_presented = self._exact_text_presented or self._exact_text_viewport_drawn
+    or (self._exact_slice_only and visible_drawn)
   if not was_drawn and self._exact_text_viewport_drawn and core.request_update then
     core.request_update(0)
   end
-  if saw_missing and not self.viewport_inflight and self.viewport_render_due == nil then
+  if visible_missing and not self.viewport_inflight and self.viewport_render_due == nil then
     self:schedule_viewport_render(false)
   end
 

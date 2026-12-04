@@ -160,7 +160,10 @@ def main(soffice, source, output, profile_uri, metadata):
     try:
         context = uno.getComponentContext()
         resolver = context.ServiceManager.createInstanceWithContext('com.sun.star.bridge.UnoUrlResolver', context)
-        deadline = time.monotonic() + 12
+        # A fresh private profile can take longer than 12 seconds to initialize
+        # on Windows. Keep polling without delaying fast starts; the caller
+        # still caps the entire export (including startup) at 45 seconds.
+        deadline = time.monotonic() + 30
         while True:
             try:
                 remote = resolver.resolve(f'uno:{pipe};urp;StarOffice.ComponentContext')

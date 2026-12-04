@@ -68,6 +68,12 @@ Configure DocLens in **Tools > Settings > Plugins > DocLens**. Settings include 
   - `Exact Layout Mode` — Always open OS-launched files directly in Exact Layout Mode (while keeping in-editor opens fast in Reading Mode, or vice versa)
   - `Remember Last Used Mode`
 
+### Faster switching to Exact Layout
+
+On Windows, Microsoft Word exports a two-page preview for cold documents longer than three pages. When switching from Reading Mode, it first tries the current heading, then estimates the page from the scroll position. The same Word instance finishes the full PDF in the background; the visible pages, position, and zoom are retained when it takes over. Search opened during the preview waits for the full PDF and then runs automatically. The temporary preview is not part of the export cache.
+
+**Preload Exact Layout in Reading Mode** (`preload_exact_in_reading`, default `true`) is available under **Tools > Settings > Plugins > DocLens**. After the active Reading tab stays idle for about 1.25 seconds, DocLens can silently prepare an uncached Office document. It runs at most one idle export at a time. Switching to Exact Layout joins the same in-flight export or uses the completed cache. If the full export has already started, the join uses it without restarting Word for a slice. PDFs and inactive restored tabs do not trigger it.
+
 ### Word table of contents in Exact Layout
 
 On Windows, DocLens can restore a missing `_Toc…` bookmark in a `.doc` or `.docx` export when the TOC title matches exactly one body paragraph. It leaves the source file, valid entries, and ambiguous matches alone. After pagination, repaired titles can also anchor scrolling between Reading Mode and Exact Layout. Word uses COM; LibreOffice uses its bundled Python/UNO bridge when available and falls back to normal export otherwise.

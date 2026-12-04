@@ -966,6 +966,7 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
 
   local lines = {}
   local outline = {}
+  local toc_titles = {}
   local stats = {
     paragraphs = 0,
     tables = 0,
@@ -1054,6 +1055,7 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
     local extra_blocks = {}
     local has_page_break = false
     local rendered_pb = false
+    local toc_ref = false
 
     for _, ch in ipairs(r_node.children or {}) do
       if type(ch) == "table" then
@@ -1063,6 +1065,9 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
           end
         elseif ch.tag == "w:tab" then
           text_buf[#text_buf + 1] = "  "
+        elseif ch.tag == "w:instrText" then
+          local code = ch.children and ch.children[1]
+          toc_ref = toc_ref or type(code) == "string" and code:upper():match("^%s*PAGEREF%s+_TOC") ~= nil
         elseif ch.tag == "w:lastRenderedPageBreak" then
           rendered_pb = true
         elseif ch.tag == "w:br" then
@@ -1117,7 +1122,7 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
         end
       end
     end
-    return txt, extra_blocks, has_page_break, rendered_pb
+    return txt, extra_blocks, has_page_break, rendered_pb, toc_ref
   end
 
   render_para = function(p_node, inline_only)
@@ -1130,7 +1135,11 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
       for _, ch in ipairs(container.children or {}) do
         if type(ch) == "table" then
           if ch.tag == "w:r" then
-            local t, eb, pb, rpb = collect_run(ch, false)
+            local t, eb, pb, rpb, toc_ref = collect_run(ch, false)
+            if toc_ref and not inline_only and #toc_titles < 256 then
+              local title = trim(table.concat(inline_parts)):gsub("[%*`_]+", "")
+              if title ~= "" then toc_titles[#toc_titles + 1] = title end
+            end
             if t ~= "" then inline_parts[#inline_parts + 1] = t end
             for _, b in ipairs(eb) do post_blocks[#post_blocks + 1] = b end
             if pb then page_break = true end
@@ -1427,6 +1436,7 @@ function parser.unpacked_to_markdown(unpacked_dir, opts)
   return {
     markdown = md,
     outline = outline,
+    toc_titles = toc_titles,
     stats = stats,
   }
 end

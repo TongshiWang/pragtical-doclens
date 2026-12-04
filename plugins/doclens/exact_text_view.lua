@@ -395,7 +395,11 @@ function Text:draw_search(x,y,w,h)
     for i,m in ipairs(f.results) do if f.current == m then count = i; break end end
   end
   local status = ("%d / %d%s"):format(count,#f.results,f.needle and f.remaining > 0 and " …" or "")
-  if self.tried and not self.backend then status = self.tr("PDF text unavailable — install PDFium or pdftotext") end
+  if self.view._exact_slice_only then
+    status = self.tr("Exporting full document…")
+  elseif self.tried and not self.backend then
+    status = self.tr("PDF text unavailable — install PDFium or pdftotext")
+  end
   local sw = math.min(font:get_width(status)+p,w*0.69)
   local field = math.max(0,w-3*p-sw)
   local text_x, text_y = x+p,y+math.floor((h-font:get_height())/2)

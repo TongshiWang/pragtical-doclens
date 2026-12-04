@@ -488,6 +488,108 @@ function Repair-WordTocPageRefs {
   return $repairs
 }
 
+# Locate only one paragraph; do not enumerate all headings or match a TOC row.
+function Get-WordPreviewFocus {
+  param($Doc, $TocRepairs, $Focus, [int]$TotalPages)
+  $page = 1
+  $yRatio = 0.0
+  if ($null -ne $Focus.focus_page) {
+    $page = [int]$Focus.focus_page
+    $yRatio = [double]$Focus.focus_y_ratio
+  } elseif ($null -ne $Focus.focus_ratio) {
+    $ratio = [Math]::Min(1.0, [Math]::Max(0.0, [double]$Focus.focus_ratio))
+    $page = [int][Math]::Floor(1.5 + $ratio * ($TotalPages - 1))
+  }
+  if ($Focus.focus_heading) {
+    try {
+      $title = Normalize-TocTitle ([string]$Focus.focus_heading)
+      $range = $Doc.Content
+      $docEnd = [int]$range.End
+      $pos = -1
+      foreach ($repair in $TocRepairs) {
+        if ((Normalize-TocTitle $repair.Text) -eq $title) { $pos = [int]$repair.Start; break }
+      }
+      if ($pos -lt 0 -and $title -and $title.Length -le 250) {
+        $tocRanges = @(foreach ($toc in $Doc.TablesOfContents) { $toc.Range })
+        $find = $range.Find
+        $find.ClearFormatting()
+        $find.Text = $title.Replace('^', '^^')
+        $find.Forward = $true
+        $find.Wrap = 0 # wdFindStop
+        $find.Format = $false
+        $find.MatchWildcards = $false
+        $find.MatchCase = $false
+        $budget = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt 16 -and $budget.ElapsedMilliseconds -lt 250 -and $find.Execute(); $i++) {
+          $start = [int]$range.Start
+          $next = [Math]::Max($start + 1, [int]$range.End)
+          $inToc = $false
+          foreach ($tocRange in $tocRanges) {
+            if ($start -ge $tocRange.Start -and $start -lt $tocRange.End) {
+              $next = [int]$tocRange.End
+              $inToc = $true
+              break
+            }
+          }
+          if (-not $inToc -and -not $range.Information(12)) {
+            $para = $range.Paragraphs.Item(1).Range
+            if ((Normalize-TocTitle ([string]$para.Text)) -eq $title) { $pos = [int]$para.Start; break }
+          }
+          if ($next -ge $docEnd) { break }
+          $range.SetRange($next, $docEnd)
+        }
+      }
+      if ($pos -ge 0) {
+        $range.SetRange($pos, $pos)
+        $hitPage = [int]$range.Information(3) # wdActiveEndPageNumber (physical page)
+        if ($hitPage -ge 1 -and $hitPage -le $TotalPages) {
+          $page = $hitPage
+          $yRatio = 0.0
+          $pageHeight = [double]$range.PageSetup.PageHeight
+          if ($pageHeight -gt 1 -and $pageHeight -lt 9999999) { $yRatio = [double]$range.Information(6) / $pageHeight }
+        }
+      }
+    } catch {} # Optional optimization; a failed lookup must not break export.
+  }
+  return @{ Page = [Math]::Min($TotalPages, [Math]::Max(1, $page)); Y = [Math]::Min(1.0, [Math]::Max(0.0, $yRatio)) }
+}
+
+function Assert-ExportNotCancelled {
+  if ($job.cancel_file -and [IO.File]::Exists([string]$job.cancel_file)) { throw 'Export cancelled' }
+}
+
+function Publish-WordPreviewSlice {
+  param($Doc, $TocRepairs, [int]$Item)
+  if (-not $job.slice_pdf) { return }
+  $path = [string]$job.slice_pdf
+  $tmp = $path + '.part.pdf'
+  try {
+    $focus = $job
+    if ($job.focus_file) {
+      # An in-flight preload requests this only if a tab joins before pagination.
+      if (-not [IO.File]::Exists([string]$job.focus_file)) { return }
+      $focus = [IO.File]::ReadAllText([string]$job.focus_file, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    }
+    $count = [int]$Doc.ComputeStatistics(2) # wdStatisticPages
+    if ($count -le 3) { return }
+    $target = Get-WordPreviewFocus -Doc $Doc -TocRepairs $TocRepairs -Focus $focus -TotalPages $count
+    $from = [int][Math]::Min($target.Page, $count - 1)
+    $to = $from + 1
+    # wdExportFromTo = 3; same options as the full export below.
+    $Doc.ExportAsFixedFormat($tmp, 17, $false, 0, 3, $from, $to, $Item, $false, $false, 0, $false, $false, $false)
+    Atomic-MoveFile -TempPath $tmp -DestPath $path
+    Emit-Event ([PSCustomObject]@{
+      event = 'stage'; stage = 'pdf_slice_published'; backend = 'word'; slice_pdf = $path
+      slice_from = $from; slice_to = $to; total_pages = $count
+      target_page = $target.Page; target_y_ratio = $target.Y
+    })
+  } catch {
+    # Full export is still useful even when slicing fails.
+  } finally {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Get-WordHeadingAnchors {
   param($Doc, $TocRepairs)
   $swA = [System.Diagnostics.Stopwatch]::StartNew()
@@ -711,6 +813,11 @@ function Invoke-OfficeComExport {
     $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
     $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
 
+    # Do not change automation settings on an already-running Word instance.
+    if ($ProgId -eq 'Word.Application' -and $ownedPid -eq 0) {
+      throw 'Could not verify a private Word automation instance'
+    }
+    Assert-ExportNotCancelled
     $app.Visible = $false
     $app.DisplayAlerts = 0
     try { $app.ScreenUpdating = $false } catch {}
@@ -728,6 +835,7 @@ function Invoke-OfficeComExport {
     $doc = $docs.Open([string]$SrcPath, $false, $true, $false)
     $swOpen.Stop()
     $script:OpenMs = [Math]::Round($swOpen.Elapsed.TotalMilliseconds, 1)
+    Assert-ExportNotCancelled
 
     $swExp = [System.Diagnostics.Stopwatch]::StartNew()
     $script:TocRepairMs = 0.0
@@ -741,6 +849,11 @@ function Invoke-OfficeComExport {
       }
       [int]$itemVal = if ($WithMarkup) { 7 } else { 0 }
       $desiredTag = if ($WithMarkup) { 'print_markup' } else { 'print_fast' }
+      Assert-ExportNotCancelled
+      if ($PreviewEarly -and $Action -eq 'export_pdf' -and $ProgId -eq 'Word.Application') {
+        Publish-WordPreviewSlice -Doc $doc -TocRepairs $tocRepairs -Item $itemVal
+      }
+      Assert-ExportNotCancelled
       try {
         # wdExportFormatPDF = 17, OptimizeFor = 0 (print), Item = 0 (content) or 7 (with markup)
         $doc.ExportAsFixedFormat([string]$tmpDest, 17, $false, 0, 0, 1, 1, [int]$itemVal, $false, $false, 0, $false, $false, $false)
@@ -765,6 +878,7 @@ function Invoke-OfficeComExport {
     $swExp.Stop()
     $script:ExportMs = [Math]::Round($swExp.Elapsed.TotalMilliseconds, 1)
 
+    Assert-ExportNotCancelled
     $published = $false
     if ($PreviewEarly -and $Action -eq 'export_pdf' -and $Kind -eq 1 -and
         $ProgId -eq 'Word.Application' -and $script:ExportModeTag -ne 'save_as2') {
@@ -772,7 +886,7 @@ function Invoke-OfficeComExport {
       # anchor extraction and COM teardown; SaveAs2 still needs Doc.Close.
       Atomic-MoveFile -TempPath $tmpDest -DestPath $DestPath
       $published = $true
-      Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'pdf_published'; backend = 'word' })
+      Emit-Event ([PSCustomObject]@{ event = 'stage'; stage = 'pdf_published'; backend = 'word'; export_mode = $script:ExportModeTag })
     }
 
     if ($Kind -eq 1) {
@@ -1001,6 +1115,7 @@ function Convert-Document {
 
   $script:BackendErrors = @()
   foreach ($b in $order) {
+    Assert-ExportNotCancelled
     if ($b -eq 'word') {
       if ($null -ne [Type]::GetTypeFromProgID('Word.Application')) {
         try {

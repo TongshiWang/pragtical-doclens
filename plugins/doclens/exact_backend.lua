@@ -238,6 +238,8 @@ local function is_stale_temp_name(name)
   return name:match("^doclens_tmp_") ~= nil
     or name:match("^%.tmp_") ~= nil
     or name:match("^tmp_render_") ~= nil
+    or name:match("^preview_slice_") ~= nil
+    or name:match("^prepare_pdf_.*%.cancel$") ~= nil
     or name:match("_job%.json$") ~= nil
     or name:match("_result%.json$") ~= nil
 end
@@ -253,6 +255,9 @@ local function clean_stale_temps_in_dir(dir)
       if fi.type == "dir" then
         if name:match("^pages_") or name:match("^zoom_cache") then
           cleaned = cleaned + clean_stale_temps_in_dir(p)
+        elseif name:match("^preview_slice_.*%.pdf%.pages$") then
+          rm_rf(p)
+          cleaned = cleaned + 1
         end
       elseif is_stale_temp_name(name) then
         if pcall(os.remove, p) then
@@ -288,6 +293,7 @@ end
 --------------------------------------------------------------------------------
 local office_queue = {}
 local office_active = nil
+local background_pdf = nil
 local office_current_concurrent = 0
 local office_max_concurrent = 0
 local office_jobs_completed = 0
@@ -306,7 +312,9 @@ local function create_handle(kind)
     if self.on_cancel then
       pcall(self.on_cancel, self)
     end
-    if self.proc then
+    if self.cancel_file then
+      atomic_write_file(self.cancel_file, "cancel")
+    elseif self.proc then
       pcall(self.proc.kill, self.proc)
     end
   end
@@ -476,12 +484,19 @@ local function run_win_helper(job, opts, handle)
   local was_cancelled = false
 
   if proc.stdout then
+    local cancel_deadline
     while true do
       if handle and handle.cancelled then
         was_cancelled = true
-        break
+        if not job.cancel_file then break end
+        if not cancel_deadline then
+          -- Let Word close its document and run COM teardown even if the
+          -- view cancels before the helper has reported its owned PID.
+          if not system.get_file_info(job.cancel_file) then atomic_write_file(job.cancel_file, "cancel") end
+          cancel_deadline = system.get_time() + 8
+        end
       end
-      local remaining = deadline - system.get_time()
+      local remaining = math.min(cancel_deadline or deadline, deadline) - system.get_time()
       if remaining <= 0 then
         timed_out = true
         break
@@ -529,7 +544,7 @@ local function run_win_helper(job, opts, handle)
     pcall(proc.wait, proc, 1000)
     if handle then
       handle.proc = nil
-      if handle.owned_com_pid then
+      if handle.owned_com_pid and not (job.cancel_file and final_res) then
         kill_owned_com_pid(handle.owned_com_pid)
       end
     end
@@ -888,6 +903,28 @@ function backend.release_pdf_handle(pdf_path)
     coalesce_key = "close:" .. safe_lower(norm),
     timeout_ms = 5000,
   }, nil, function() end)
+end
+
+local function remove_preview_slice(path)
+  if not path then return end
+  local function remove_closed_slice()
+    core.add_thread(function()
+      -- WinRT release is serialized after any active slice raster. Give
+      -- Windows a short grace period to finish closing the file mapping.
+      for _ = 1, 25 do
+        os.remove(path)
+        if not system.get_file_info(path) then break end
+        coroutine.yield(0.04)
+      end
+      rm_rf(path .. ".pages")
+      os.remove(path .. ".part.pdf")
+    end)
+  end
+  if system.get_file_info(path) and (pdf_worker.proc or worker_pump_running) then
+    enqueue_worker_request({cmd = "close_pdf", pdf_path = path}, {timeout_ms = 5000}, nil, remove_closed_slice)
+  else
+    remove_closed_slice()
+  end
 end
 
 local function release_worker_pdfs_in_dir(doc_cache)
@@ -1387,7 +1424,48 @@ end
 ---exact page dimensions (lightweight, zero bitmap rasterization) so the view can
 ---build non-jumping placeholders for arbitrarily long documents.
 ---@param path string
----@param opts? { backend?: string, force?: boolean, include_markup?: boolean, on_progress?: fun(ev:table), on_preview?: fun(meta:table), timeout_ms?: integer }
+local function pdf_output_paths(path, include_markup, is_pdf)
+  local dir = backend.cache_dir_for(path)
+  return dir,
+    dir .. PATHSEP .. (include_markup and "pdf_meta_rev.json" or "pdf_meta.json"),
+    is_pdf and path or (dir .. PATHSEP .. (include_markup and "exact_rev.pdf" or "exact.pdf"))
+end
+
+local function preload_path_key(path)
+  local norm = common.normalize_path(path)
+  return PLATFORM == "Windows" and safe_lower(norm) or norm
+end
+
+local function same_warm_export(job, path, sig, markup)
+  return job and not job.joined and job.signature == sig and job.markup == markup
+    and job.path == preload_path_key(path)
+end
+
+-- Never enqueue idle work behind an existing converter. The lease belongs
+-- to Reading; after promotion only the foreground handle can cancel it.
+function backend.preload_pdf(path, opts, callback)
+  if background_pdf or office_active or #office_queue > 0 then return nil, "busy" end
+  local sig = opts.signature or backend.file_fingerprint(path)
+  if not sig or path:lower():match("%.pdf$") then return end
+  local markup = opts.include_markup == true
+  local _, meta_file, pdf = pdf_output_paths(path, markup, false)
+  if is_valid_pdf_meta(read_json(meta_file), sig, pdf, markup) then return end
+  local job = {path = preload_path_key(path), signature = sig, markup = markup,
+    options = {backend = opts.backend, include_markup = markup}, done = callback}
+  job.options.preload = job
+  background_pdf = job
+  job.handle = backend.prepare_pdf(path, job.options, function(meta, err)
+    job.finished = true
+    if background_pdf == job then background_pdf = nil end
+    if job.finish then job.finish(meta, err) end
+    callback(not job.joined and meta or nil)
+  end)
+  return {cancel = function()
+    if not job.joined and not job.finished then job.handle:cancel() end
+  end}
+end
+
+---@param opts? table # backend, force, include_markup, focus, on_progress, on_preview, timeout_ms
 ---@param callback fun(meta?: table, err?: string)
 ---@return table handle
 function backend.prepare_pdf(path, opts, callback)
@@ -1404,9 +1482,30 @@ function backend.prepare_pdf(path, opts, callback)
   local is_pdf = (ext == "pdf")
   local include_markup = (opts.include_markup == true) and not is_pdf
 
-  local doc_cache = backend.cache_dir_for(path)
-  local pdf_meta_file = doc_cache .. PATHSEP .. (include_markup and "pdf_meta_rev.json" or "pdf_meta.json")
-  local out_pdf = is_pdf and path or (doc_cache .. PATHSEP .. (include_markup and "exact_rev.pdf" or "exact.pdf"))
+  local preload = opts.preload
+  if preload then
+    handle.on_cancel = function()
+      if background_pdf == preload then background_pdf = nil end
+      preload.done(nil)
+    end
+  end
+  if not opts.force and not preload and not is_pdf and same_warm_export(background_pdf, path, sig, include_markup) then
+    local job = background_pdf
+    job.joined, job.finish = true, callback
+    job.options.on_progress, job.options.on_preview = opts.on_progress, opts.on_preview
+    job.options.focus = opts.focus
+    if job.focus_file and opts.focus then write_json_atomic(job.focus_file, opts.focus) end
+    if job.replay_preview then job.replay_preview() end
+    if opts.on_progress then
+      pcall(opts.on_progress, {event = "stage", stage = "exporting_pdf", indeterminate = true, joined_preload = true})
+    end
+    return job.handle
+  end
+
+  local doc_cache, pdf_meta_file, out_pdf = pdf_output_paths(path, include_markup, is_pdf)
+  local function forward_progress(ev)
+    if opts.on_progress then opts.on_progress(ev) end
+  end
 
   if not opts.force then
     local cached = read_json(pdf_meta_file)
@@ -1429,6 +1528,11 @@ function backend.prepare_pdf(path, opts, callback)
   end
 
   core.add_thread(function()
+    if handle.cancelled then return end
+    if preload and not preload.joined and (office_active or #office_queue > 0) then
+      callback(nil, "busy")
+      return
+    end
     local res, err
     if PLATFORM ~= "Windows" or is_pdf then
       invalidate_rendered_png_dirs(doc_cache, include_markup)
@@ -1489,46 +1593,98 @@ function backend.prepare_pdf(path, opts, callback)
         end
         if handle.cancelled then release_office_slot(handle); return end
 
-        local finalized, reported = false, false
-        local preview_early = type(opts.on_preview) == "function" and (pref == "auto" or pref == "word")
-        -- Until final metadata is committed, never associate old anchors
-        -- with a newly published PDF (including a same-signature force load).
-        if preview_early then pcall(os.remove, pdf_meta_file) end
-        if preview_early and not (pdf_worker.proc and pdf_worker.ready) then
-          -- Overlap WinRT worker startup with the Word export. Never wait for
-          -- this opportunistic warmup; the first real request can retry.
-          enqueue_worker_request({cmd = "ping"}, { priority = "low", timeout_ms = 5000 }, handle)
+        local finalized, full_reported = false, false
+        local preview_early = (opts.on_preview or preload) and (pref == "auto" or pref == "word")
+        local focus = opts.focus or {}
+        local slice = preview_early and (preload or opts.focus) and
+          (doc_cache .. PATHSEP .. "preview_slice_" .. handle.id .. ".pdf") or nil
+        local cancel_file = doc_cache .. PATHSEP .. handle.id .. ".cancel"
+        local focus_file = preload and slice and (slice .. ".focus.json")
+        if focus_file then
+          preload.focus_file = focus_file
+          if preload.joined and opts.focus then write_json_atomic(focus_file, opts.focus) end
         end
-        local function progress(ev)
-          if ev.stage ~= "pdf_published" then
-            if opts.on_progress then opts.on_progress(ev) end
-            return
+        -- Never associate old v3 anchors with a newly published PDF.
+        pcall(os.remove, pdf_meta_file)
+        local function warm_worker()
+          if not (pdf_worker.proc and pdf_worker.ready) then
+            enqueue_worker_request({cmd = "ping"}, { priority = "low", timeout_ms = 5000 }, handle)
           end
-          if not preview_early or reported then return end
-          reported = true
-          -- Only the final helper result may persist v3 metadata/anchors.
-          enqueue_worker_request({cmd = "inspect_pdf", pdf_path = out_pdf}, {
-            priority = "high", timeout_ms = opts.timeout_ms,
-          }, handle, function(r)
-            if finalized or handle.cancelled or not (r and r.ok)
-                or type(r.page_sizes) ~= "table" or #r.page_sizes == 0 then return end
-            opts.on_preview({backend = ev.backend, pdf_path = out_pdf,
-              page_count = r.page_count, page_sizes = r.page_sizes})
-          end)
         end
+        if opts.on_preview and preview_early then warm_worker() end
+        local function progress(ev)
+          if ev.stage == "pdf_slice_published" and ev.slice_pdf == slice and opts.on_preview then
+            local from, to = tonumber(ev.slice_from), tonumber(ev.slice_to)
+            local count, target = tonumber(ev.total_pages), tonumber(ev.target_page)
+            if not from or not to or not count or not target
+                or from < 1 or to ~= from + 1 or to > count
+                or target < from or target > to then return end
+            enqueue_worker_request({cmd = "inspect_pdf", pdf_path = slice}, {
+              timeout_ms = opts.timeout_ms,
+            }, handle, function(r)
+              if finalized or full_reported or handle.cancelled or not (r and r.ok)
+                  or type(r.page_sizes) ~= "table" or #r.page_sizes ~= to - from + 1 then return end
+              local sizes = {}
+              for i = 1, count do sizes[i] = r.page_sizes[i - from + 1] or r.page_sizes[1] end
+              opts.on_preview({backend = ev.backend, pdf_path = slice, page_sizes = sizes,
+                page_count = count, slice_from = from, slice_to = to,
+                target_page = target, target_y_ratio = tonumber(ev.target_y_ratio) or 0})
+            end)
+          elseif ev.stage == "pdf_published" then
+            if not opts.on_preview then
+              if preload then preload.published = ev end
+              return
+            end
+            -- Only the helper's final result may persist v3 metadata/anchors.
+            enqueue_worker_request({cmd = "inspect_pdf", pdf_path = out_pdf}, {
+              timeout_ms = opts.timeout_ms,
+            }, handle, function(r)
+              if finalized or handle.cancelled or not (r and r.ok)
+                  or type(r.page_sizes) ~= "table" or #r.page_sizes == 0 then return end
+              full_reported = true
+              opts.on_preview({backend = ev.backend, pdf_path = out_pdf, export_mode = ev.export_mode,
+                page_count = r.page_count, page_sizes = r.page_sizes})
+              remove_preview_slice(slice)
+              slice = nil
+            end)
+          else
+            forward_progress(ev)
+          end
+        end
+        if preload then
+          preload.replay_preview = function()
+            if preload.published then progress(preload.published) else warm_worker() end
+          end
+        end
+        handle.cancel_file = cancel_file
         local ok_call, r_res, r_err = pcall(run_win_helper, {
           action = "export_pdf",
           input_path = path,
           out_pdf = out_pdf,
           backend = pref,
           include_markup = include_markup,
-          preview_early = preview_early,
+          preview_early = preview_early == true,
+          slice_pdf = slice,
+          focus_heading = focus.focus_heading,
+          focus_ratio = focus.focus_ratio,
+          focus_page = focus.focus_page,
+          focus_y_ratio = focus.focus_y_ratio,
+          focus_file = focus_file,
+          cancel_file = cancel_file,
         }, {
           job_dir = doc_cache,
           timeout_ms = opts.timeout_ms,
           on_progress = progress,
         }, handle)
         finalized = true
+        handle.cancel_file = nil
+        os.remove(cancel_file)
+        if focus_file then os.remove(focus_file); preload.focus_file = nil end
+        if slice then
+          -- The completion callback below must stop issuing slice renders
+          -- before the queued close command runs.
+          remove_preview_slice(slice)
+        end
         release_office_slot(handle)
         if not ok_call then
           err = tostring(r_res)
@@ -1657,13 +1813,15 @@ function backend.render_pages(pdf_path, doc_path, opts, callback)
 
   local doc_cache = backend.cache_dir_for(doc_path or pdf_path)
   local pages_dir
-  if is_zoom then
+  if opts.preview_slice then
+    pages_dir = pdf_path .. ".pages"
+  elseif is_zoom then
     pages_dir = doc_cache .. PATHSEP .. (use_rev_slot and "zoom_cache_rev" or "zoom_cache")
   else
     pages_dir = doc_cache .. PATHSEP .. "pages_" .. scale_tag(scale, use_rev_slot)
   end
 
-  ensure_dir_signature(pages_dir, opts.signature)
+  if not opts.preview_slice then ensure_dir_signature(pages_dir, opts.signature) end
 
   local seen, unique_pages = {}, {}
   for _, pnum in ipairs(req_pages) do
@@ -1728,7 +1886,7 @@ function backend.render_pages(pdf_path, doc_path, opts, callback)
       if handle.cancelled then return end
 
       local res, err = w_res, w_err
-      if not (res and res.ok) and err ~= "cancelled" then
+      if not (opts.preview_slice or opts.quiet) and not (res and res.ok) and err ~= "cancelled" then
         -- Fallback to one-shot helper if persistent worker could not serve request
         res, err = run_win_helper({
           action = "render_pages",

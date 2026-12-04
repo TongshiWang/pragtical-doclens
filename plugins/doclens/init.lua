@@ -20,6 +20,7 @@ config.plugins.doclens = common.merge({
   os_open_mode = "default",
   show_revisions = false,
   exact_backend = "auto",
+  preload_exact_in_reading = true,
   render_scale = "1.5",
   canvas_memory_budget_mb = "128",
   global_canvas_memory_budget_mb = "256",
@@ -465,6 +466,13 @@ config.plugins.doclens.config_spec = {
       { "WPS Office (Local COM)", "wps" },
       { "LibreOffice (Cross-Platform)", "libreoffice" },
     },
+  },
+  {
+    label = "Preload Exact Layout in Reading Mode / 阅读模式下预热准确格式",
+    description = "Silently prepare the Exact Layout PDF after an active Reading tab is idle. / 活动阅读标签空闲后，静默准备准确格式 PDF。",
+    path = "preload_exact_in_reading",
+    type = "toggle",
+    default = true,
   },
   {
     label = "Exact Mode Render Resolution",
