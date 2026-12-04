@@ -10,6 +10,7 @@ local MarkdownView = require "core.markdownview"
 local docx_parser = require "plugins.doclens.docx_parser"
 local pptx_parser = require "plugins.doclens.pptx_parser"
 local exact_backend = require "plugins.doclens.exact_backend"
+local md_layout = require "plugins.doclens.md_layout"
 
 ---@class plugins.doclens.view : core.view
 local DocLensView = View:extend()
@@ -802,6 +803,7 @@ function DocLensView:attach_markdown(md_text, unzip_dir)
   local prev_scroll_y = self.md_view and (self.md_view.scroll.to.y or self.md_view.scroll.y) or 0
   local prev_scroll_x = self.md_view and (self.md_view.scroll.to.x or self.md_view.scroll.x) or 0
   local mv = MarkdownView({ text = md_text, title = self:get_name() })
+  md_layout.attach(mv)
   local norm_unzip = common.normalize_path(unzip_dir)
 
   -- Restrict relative image/link resolution strictly to this document's unpacked directory
