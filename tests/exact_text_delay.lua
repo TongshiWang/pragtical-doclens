@@ -8,7 +8,8 @@ local config = require "core.config"
 config.plugins.ipc = false
 config.plugins.workspace = false
 config.plugins.plugin_manager = false
-config.plugins.doclens = { exact_backend = "word", auto_reload = false }
+local windows = PLATFORM == "Windows"
+config.plugins.doclens = { exact_backend = windows and "word" or "libreoffice", auto_reload = false }
 local docx = assert(os.getenv("DOCLENS_TEST_DELAY_DOCX"))
 local case = assert(os.getenv("DOCLENS_TEST_DELAY_CASE"))
 local profile_only = os.getenv("DOCLENS_TEST_DELAY_PROFILE_ONLY") == "1"
@@ -83,16 +84,18 @@ local function run()
   log:write(("%s cache_hit=%s first_present_ms=%.1f pre_present_pdfium_open=%d pre_present_page=%d\n")
     :format(case, tostring(v.exact_cache_hit), ms(started, first_frame), pre_opens, pre_pages))
   if case == "cold" then
-    assert(not v.exact_cache_hit, "cold must export Word")
-    if not profile_only then
+    assert(not v.exact_cache_hit, "cold must export the document")
+    if not profile_only and windows then
       assert(v.active_export_handle and #v.exact_anchors == 0, "Word preview waited for anchors/cleanup")
       local first_page = v.exact_pages[1]
       pump_until(function() return not v.active_export_handle end, 30, "Word final metadata")
       assert(#v.exact_anchors == 26 and v.exact_pages[1] == first_page,
         "final Word anchors must arrive without rebuilding the preview")
       log:write(("word_final_after_present_ms=%.1f\n"):format(ms(first_frame, system.get_time())))
+    elseif not windows then
+      assert(#v.exact_anchors == 26, "cold LibreOffice export must include all UNO anchors")
     end
-  else assert(v.exact_cache_hit, "hot must reuse Word export") end
+  else assert(v.exact_cache_hit, "hot must reuse the document export") end
   if not profile_only then assert(pre_opens == 0 and pre_pages == 0, "text ran before first presented canvas") end
 
   if case == "find" or case == "find_early" then

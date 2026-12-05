@@ -399,7 +399,7 @@ local function audit_extracted_dir(root_dir, limits)
   return true, { entries = file_count, total_bytes = total_bytes }
 end
 
----Extract an OOXML zip package into out_dir using OS-native archive tools (tar/unzip)
+---Extract an OOXML ZIP package using unzip or a ZIP-capable libarchive tar
 ---after Central Directory security validation and via an atomic temp directory swap.
 ---@param docx_path string
 ---@param out_dir string
@@ -460,10 +460,12 @@ function parser.unzip(docx_path, out_dir, limits)
 
   local proc, err = process.start(cmd, proc_opts)
   if not proc and PLATFORM ~= "Windows" then
-    proc, err = process.start({ "tar", "-xf", docx_path, "-C", tmp_dir }, proc_opts)
+    -- GNU tar cannot extract ZIP. Only try the explicitly ZIP-capable binary.
+    proc, err = process.start({ "bsdtar", "-xf", docx_path, "-C", tmp_dir }, proc_opts)
   end
   if not proc then
     rm_rf(tmp_dir)
+    if PLATFORM ~= "Windows" then return false, "Install unzip or bsdtar to extract Office ZIP documents." end
     return false, err or "failed to spawn archive extractor"
   end
   local timeout_sec = (limits and tonumber(limits.timeout_sec)) or 30

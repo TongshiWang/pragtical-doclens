@@ -1,4 +1,4 @@
--- Run via test_toc.py in a fresh disposable Windows Pragtical portable install.
+-- Run via test_toc.py in a fresh disposable Pragtical portable install.
 io.stdout:setvbuf("no")
 assert(os.getenv("DOCLENS_TEST_USERDIR") == USERDIR, "not a disposable USERDIR")
 local core = require "core"
@@ -12,7 +12,11 @@ if check_stale then
   local meta_path = backend.cache_dir_for(path) .. PATHSEP .. "pdf_meta.json"
   local f = assert(io.open(meta_path, "rb"))
   local old = json.decode(f:read("*a")); f:close()
-  old.schema_version, old.anchors = 2, {}
+  if PLATFORM == "Linux" then
+    old.unix_layout_version, old.anchors, old.export_mode = nil, nil, nil
+  else
+    old.schema_version, old.anchors = 2, {}
+  end
   f = assert(io.open(meta_path, "wb"))
   assert(f:write(json.encode(old))); f:close()
 end
@@ -31,7 +35,9 @@ end
 backend.prepare_pdf(path, options, function(meta, err)
   if not meta then io.stderr:write(tostring(err), "\n")
   elseif meta.backend ~= engine then io.stderr:write("unexpected backend: ", tostring(meta.backend), "\n")
-  elseif check_stale and (meta.cache_hit or meta.schema_version ~= 3) then io.stderr:write("v2 cache was reused\n")
+  elseif os.getenv("DOCLENS_TOC_REQUIRE_UNO") == "1" and meta.export_mode ~= "libreoffice_uno" then
+    io.stderr:write("Linux UNO export required; plain conversion is not a pass\n")
+  elseif check_stale and (meta.cache_hit or meta.schema_version ~= 3) then io.stderr:write("old PDF cache was reused\n")
   else exported, exit_code = meta, 0 end
   completed = true
 end)
@@ -61,12 +67,22 @@ if exported and os.getenv("DOCLENS_TOC_CHECK_SCROLL") == "1" then
   v.size.x, v.size.y = 1050, 700
   assert(pump_until(function() return v.md_view and v.md_view:is_ready() end, 15, function() v:update() end),
     "Reading Mode could not lay out the real TOC fixture")
-  v.exact_ready, v.exact_anchors = true, exported.anchors
-  for i in ipairs(exported.page_sizes) do
-    local page = {index=i, y_offset=(i-1)*1100, target_h=1050, target_w=740}
-    v.exact_pages[i], v.exact_pages_map[i] = page, page
+  if PLATFORM == "Linux" then
+    v:set_mode("exact")
+    assert(pump_until(function()
+      assert(not v.error_message, v.error_message)
+      return v.exact_ready and #v.exact_pages == exported.page_count
+    end, 25, function() v:update() end), "real Exact page geometry was not loaded")
+    assert(v.exact_cache_hit and #v.exact_anchors == #exported.anchors)
+    v.mode = "reading"
+  else
+    v.exact_ready, v.exact_anchors = true, exported.anchors
+    for i in ipairs(exported.page_sizes) do
+      local page = {index=i, y_offset=(i-1)*1100, target_h=1050, target_w=740}
+      v.exact_pages[i], v.exact_pages_map[i] = page, page
+    end
+    v.exact_content_h = #v.exact_pages * 1100
   end
-  v.exact_content_h = #v.exact_pages * 1100
   local pairs = v:build_scroll_anchor_pairs()
   assert(#pairs > 2, "recovered headings did not map to real Reading Mode paragraphs")
   local point = pairs[2]

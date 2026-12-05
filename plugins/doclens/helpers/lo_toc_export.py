@@ -1,4 +1,4 @@
-"""Private LibreOffice/UNO Word-to-PDF export on Windows (bundled Python).
+"""Private LibreOffice/UNO Word-to-PDF export (Windows and POSIX).
 
 LibreOffice imports Word TOCs as indexes with cached text, not PAGEREF
 fields. For a missing internal bookmark, restore the link target and replace
@@ -7,10 +7,13 @@ entire index: doing so can discard manually styled entries.
 """
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 from uuid import uuid4
@@ -139,9 +142,42 @@ def get_anchors(doc, paragraphs, recovered):
     return anchors
 
 
-def main(soffice, source, output, profile_uri, metadata):
-    # -I ignores an inherited PYTHONPATH. Import only the UNO shipped alongside soffice.
-    sys.path.insert(0, str(Path(soffice).parent))
+def stop_posix_group(office):
+    """The private session can outlive its soffice launcher."""
+    try:
+        os.killpg(office.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        office.wait(timeout=2)
+        return
+    deadline = time.monotonic() + 1
+    while True:
+        office.poll()
+        try:
+            os.killpg(office.pid, 0)
+        except ProcessLookupError:
+            break
+        if time.monotonic() >= deadline:
+            try:
+                os.killpg(office.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            break
+        time.sleep(.025)
+    office.wait(timeout=2)
+
+
+def main(soffice, source, output, profile_uri, metadata, cancel_file=None, timeout='40'):
+    # -I ignores inherited PYTHONPATH/user site-packages. On Debian/Ubuntu,
+    # distro python3-uno is on the system sys.path even in isolated mode.
+    if not sys.flags.isolated:
+        raise RuntimeError('UNO exporter must run with python -I')
+    is_windows = os.name == 'nt'
+    program = Path(soffice).parent if is_windows else Path(soffice).resolve().parent
+    if is_windows:
+        sys.path.insert(0, str(program))
+    elif (program / 'uno.py').is_file() or (program / 'pyuno.so').is_file():
+        # Standalone LibreOffice builds may ship a matching Python and UNO.
+        sys.path.append(str(program))
     import uno
     from com.sun.star.beans import PropertyValue
     from com.sun.star.connection import NoConnectException
@@ -152,10 +188,34 @@ def main(soffice, source, output, profile_uri, metadata):
         return p
 
     pipe = 'pipe,name=doclens' + uuid4().hex
+    cancelled, done = threading.Event(), threading.Event()
+    cancel_path = Path(cancel_file) if cancel_file else None
+    owner = os.getppid()
+    if not is_windows:
+        # The watcher can also interrupt a blocking UNO call by closing its peer.
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, lambda *_: cancelled.set())
+        if cancel_path and cancel_path.exists():
+            raise RuntimeError('UNO export cancelled')
     office = subprocess.Popen([soffice, f'-env:UserInstallation={profile_uri}', '--headless',
                                '--norestore', '--nofirststartwizard',
                                f'--accept={pipe};urp;StarOffice.ServiceManager'],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=not is_windows)
+    watcher = None
+    if not is_windows:
+        watch_deadline = time.monotonic() + max(.001, float(timeout))
+
+        def watch():
+            while not done.wait(.05):
+                if (cancelled.is_set() or os.getppid() != owner or time.monotonic() >= watch_deadline
+                        or (cancel_path and cancel_path.exists())):
+                    cancelled.set()
+                    stop_posix_group(office)
+                    break
+
+        watcher = threading.Thread(target=watch, name='doclens-office-watch')
+        watcher.start()
     desktop = doc = None
     try:
         context = uno.getComponentContext()
@@ -169,7 +229,7 @@ def main(soffice, source, output, profile_uri, metadata):
                 remote = resolver.resolve(f'uno:{pipe};urp;StarOffice.ComponentContext')
                 break
             except NoConnectException:
-                if office.poll() is not None or time.monotonic() >= deadline:
+                if cancelled.is_set() or office.poll() is not None or time.monotonic() >= deadline:
                     raise
                 time.sleep(.1)
         desktop = remote.ServiceManager.createInstanceWithContext('com.sun.star.frame.Desktop', remote)
@@ -196,12 +256,20 @@ def main(soffice, source, output, profile_uri, metadata):
                 if desktop:
                     desktop.terminate()
             finally:
-                try:
-                    office.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    subprocess.run(['taskkill.exe', '/PID', str(office.pid), '/T', '/F'],
-                                   capture_output=True, timeout=5, check=False)
-                    office.wait(timeout=4)
+                if is_windows:
+                    try:
+                        office.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        subprocess.run(['taskkill.exe', '/PID', str(office.pid), '/T', '/F'],
+                                       capture_output=True, timeout=5, check=False)
+                        office.wait(timeout=4)
+                else:
+                    done.set()
+                    watcher.join()
+                    if not cancelled.is_set():
+                        stop_posix_group(office)
+    if cancelled.is_set():
+        raise RuntimeError('UNO export cancelled or timed out')
 
 
 if __name__ == '__main__':

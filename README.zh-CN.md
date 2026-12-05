@@ -15,7 +15,7 @@
    - 自动通过**全局 FIFO 串行队列**调度本机 Microsoft Word / PowerPoint / WPS / LibreOffice 生成原版 PDF（Word 开启顶部 **Revisions** 时按原版修订批注 `Item = 7` 导出；Office COM 统一启用 `AutomationSecurity = 3` 禁用宏），随后极速读取总页数与每页真实宽高建立无跳动占位布局，并**仅优先光栅化当前视口及前后 1–2 页**。
    - **幻灯片高度适应与垂直居中**：演示文稿在 **Fit Width（适应页面）** 模式下自动封顶视口高度并在高屏宽下垂直居中对齐，宽屏 16:9 / 4:3 页面不会被纵向裁切。
    - **常驻 Worker、高清重绘与内存预算**：Windows 复用空闲自动退出的 `Windows.Data.Pdf` 常驻 Worker（已在 Windows 11 实机验收，异常退出自动重建），放大视图直接重绘原版 PDF；按字节预算执行 **Page Canvas LRU 淘汰**（默认 `128 MiB`）并在累计淘汰每 `32 MiB` 及关闭标签页时主动回收底层 C++ Canvas 像素缓存。
-   - **跨模式标题与页码锚点同步（`Ctrl+Shift+M`）**：随 Word PDF 导出提取原版标题 `(page, y_ratio)` 锚点，对演示文稿与无原生锚点场景则通过 `outline[i].page_hint` 与 `MarkdownView` 标题纵坐标分段线性插值，切页对齐稳健可靠。
+   - **跨模式标题与页码锚点同步（`Ctrl+Shift+M`）**：随 Word 或 LibreOffice/UNO PDF 导出提取原版标题 `(page, y_ratio)` 锚点，对演示文稿与无原生锚点场景则通过 `outline[i].page_hint` 与 `MarkdownView` 标题纵坐标分段线性插值，切页对齐稳健可靠。
    - **安全边界与进程隔离**：OOXML 读取先经纯 Lua Central Directory + LFH 双重安全校验；Microsoft Word COM（`Word.Application`）与 PowerPoint COM（`PowerPoint.Application`）**严格使用各自独立 COM 实例**并共用全局串行队列，打开前均执行 **`AutomationSecurity = 3` 写入后回读校验（fail-closed 禁宏保护）**（WPS 中 `KWPS.Application` 支持并回读校验 `AutomationSecurity = 3`，而 `KWPP.Application` 忽略该写入并回读 `1`）；WinRT PDF Worker 全局单例按请求 `id` 严格隔离回包，全部 Lua 子进程管道读取均已彻底移除 `process.stream:read("all")`（改用非阻塞 `proc:read_stdout(8192)` / `proc:read_stderr(4096)` 轮询），在 [`pragtical/pragtical#749`](https://github.com/pragtical/pragtical/pull/749) 合入前后的 LuaJIT 版本上均可直接稳定运行。
    - **跨标签全局内存与磁盘缓存生命周期管理**：在单标签 `128 MiB` 预算之上增加 **全局多标签画布内存上限**（`global_canvas_memory_budget_mb`，默认 **`256 MiB`**，优先淘汰后台标签页并在切回时从磁盘 PNG 秒级恢复），并引入 **磁盘缓存空间上限**（`disk_cache_limit_mb`，默认 **`512 MiB`**），自动清理超限最久未访问的非活动文档缓存及遗留临时文件，手动清理同样保护已打开中的标签页。
    - **关联打开失败兜底与能力边界标注**：错误提示卡片支持 **`选择其他程序打开...`**（Windows 调用系统 `OpenAs_RunDLL`，避免已被设为默认应用时无限唤起自身）、**`在文件夹中显示`**、**`阅读模式`** 与 **`重试`**；演示文稿准确模式明确标注为**静态幻灯片版式**（不含动画、切换效果与音视频播放）；演讲者备注仍可在阅读模式中查看（`Ctrl+Shift+M`）。
@@ -46,9 +46,9 @@
 | **Windows 11 — Microsoft Word COM (`Word.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机完成全链路验收** | 实测通过 `.docx`/`.doc`/`.docm`/`.dot`/`.dotx`/`.dotm`/`.rtf`/`.odt`：无批注（`print_fast`）与带修订批注（`print_markup`）PDF 导出、中间 `.docx` 转换（`doc_to_docx`）、`AutomationSecurity = 3` 禁用宏、标题锚点提取、全局串行排队、导出取消、加密文档拦截、高倍重绘、300 页长文档压测与 Worker 自动重启。 |
 | **Windows 11 — Microsoft PowerPoint COM (`PowerPoint.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机完成全链路验收** | 实测通过 `.pptx`/`.ppt`/`.ppsx`/`.pps`/`.odp`：`DisplayAlerts = 1`（`ppAlertsNone`）、`AutomationSecurity = 3`、`Presentations.Open(..., WithWindow=0)` 静默打开、PDF 导出（主路径 `SaveAs(..., 32)` + `ExportAsFixedFormat` 回退）、`.ppt`/`.pps`/`.odp` → `.pptx` 中间转换、Slide 3 跨模式同步与适应高度居中布局。 |
 | **Windows 11 — WPS Office COM (`KWPS.Application` / `KWPP.Application`) + WinRT `Windows.Data.Pdf`** | **✅ 已在 Windows 11 实机验收（WPS 12.1.0）** | 实测通过 `.wps`/`.wpt`/`.docx`/`.doc`/`.rtf`（`KWPS`）与 `.pptx`/`.ppt`/`.ppsx`/`.pps`（`KWPP`），含 Prometheus 多进程宿主+子进程 PID 追踪与零残留退出。已知边界：`KWPS` 支持 `AutomationSecurity = 3`，而 `KWPP` 忽略该写入（读回 `1`）；`KWPS` 无头打开 `.odt` 挂起、`KWPP` 打开 `.odp` 报 `0xFFF40002`，因此 `auto` 模式会自动跳过 WPS，显式指定 `wps` 时快速报错返回。 |
-| **Windows 11 & Linux (`Ubuntu 24.04` WSL2) — LibreOffice (`soffice --headless`) + WinRT / Poppler / MuPDF** | **✅ 已在 Windows 11 与 Linux WSL2 实测（macOS 未测）** | Windows 11 实测 `LibreOffice 26.8.3.1` 全格式通过（采用短临时目录 `%TEMP%\dl_lo_*` 隔离配置避免 `MAX_PATH` 静默失败）；`Ubuntu 24.04` WSL2（`Pragtical 3.16.0-jit`）实测通过 `LibreOffice 24.2.7.2`、`pdfinfo`/`pdftoppm` 及无 Poppler 时的独立 `mutool pages`/`mutool draw`，且获上游维护者 Linux 真机确认 `.odt`/`.pdf` 正常。中文字体回退与分页细节可能与 MS Office 存在差异，且不支持 Word 原生批注气泡。 |
+| **Windows 11 & Linux (`Ubuntu 24.04` WSL2) — LibreOffice (`soffice --headless`) + WinRT / Poppler / MuPDF** | **✅ 已在 Windows 11 与 Linux WSL2 实测（macOS 未测）** | Windows 11 实测 `LibreOffice 26.8.3.1` 全格式通过（采用短临时目录 `%TEMP%\dl_lo_*` 隔离配置避免 `MAX_PATH` 静默失败）；`Ubuntu 24.04` WSL2（`Pragtical 3.16.0-jit`）实测通过 `LibreOffice 24.2.7.2`、隔离 Python/UNO、`pdfinfo`/`pdftoppm` 及无 Poppler 时的独立 `mutool pages`/`mutool draw`，且获上游维护者 Linux 真机确认 `.odt`/`.pdf` 正常。中文字体回退与分页细节可能与 MS Office 存在差异，且不支持 Word 原生批注气泡。 |
 
-> **平台实机验证说明**：实机测试已覆盖 **Windows 11**（真实桌面 GUI + MS Word/PowerPoint/WPS COM + LibreOffice + WinRT）与 **Linux**（`Ubuntu 24.04` WSL2 无头自动化测试 + 维护者 Linux 真机确认 `.odt`/`.pdf`）。**Windows 10 与 macOS 尚未经过真机验证。**
+> **平台实机验证说明**：实机测试已覆盖 **Windows 11**（真实桌面 GUI + MS Word/PowerPoint/WPS COM + LibreOffice + WinRT）与 **Linux**（`Ubuntu 24.04` WSL2 无头 CLI/MockGPU、真实 WSLg/X11 全屏与生命周期测试，以及维护者 Linux 真机确认 `.odt`/`.pdf`）。**Windows 10 与 macOS 尚未经过真机验证。**
 
 ---
 
@@ -71,15 +71,23 @@
 
 ### 准确格式中的 Word 目录
 
-在 Windows 上，若 `.doc` 或 `.docx` 的目录项标题能唯一匹配到正文段落，DocLens 可在导出时补回缺失的 `_Toc…` 书签。不会改动源文件、正常目录项或有歧义的匹配。重新分页后，修复的标题也可用于阅读模式与准确格式之间的滚动同步。Word 使用 COM；LibreOffice 有随附的 Python/UNO 组件时才启用修补，否则保持普通导出。
+若 `.doc` 或 `.docx` 的目录项标题能唯一匹配到正文段落，DocLens 可在导出时补回缺失的 `_Toc…` 书签。不会改动源文件、正常目录项或有歧义的匹配。重新分页后，标题锚点可用于阅读模式与准确格式之间的滚动同步。Word 使用 Windows COM；LibreOffice 使用随附的 Python/UNO 或相容的系统 `python3-uno`（例如 Ubuntu），在独立配置目录中导出，UNO 缺失或失败时回退到普通 `soffice`。Linux 普通阅读不会启动 LibreOffice，旧格式需要转换或显式开启预导出时除外。
+
+旧 Linux 版式缓存会为几何与 UNO 升级重建一次，Windows v3 缓存契约不变。安装 UNO 或更换字体后，可用**重新加载**或**清除 DocLens 缓存**重建已缓存的导出文件。实际页数取决于 LibreOffice 可用字体。
 
 ### 可选的 PDF 文本层
 
 **准确格式透明文字层**（`exact_text_layer`，默认 `true`）支持对 PDF 或 Office 导出页面的内嵌文字选字、复制、搜索。关闭后仅显示页面并支持拖拽平移，不加载 PDFium、不探测 `pdftotext`、不写 `pdf-text-*` 缓存；按 `Ctrl+F` 会提示文字层已关闭。启用时，文本提取与页面渲染相互独立：
 
-1. DocLens 优先通过 LuaJIT FFI 加载本机兼容的 **PDFium**。将 `config.plugins.doclens.pdfium_path` 设为兼容动态库的绝对路径（例如 `C:\path\to\pdfium.dll`），可替代自动查找。PDFium 为可选依赖，插件不捆绑 DLL。
-2. 找不到可用的 PDFium 时，可回退到 **Poppler** 的 `pdftotext -bbox-layout`。将 Poppler 加入 `PATH`，或用 `DOCLENS_PDFTOTEXT_PATH` 指定其可执行文件。Git for Windows 等环境里的同名 Xpdf 命令不提供文字坐标，DocLens 会跳过它。
+1. DocLens 优先通过 LuaJIT FFI 加载本机兼容的 **PDFium**。将 `config.plugins.doclens.pdfium_path` 设为兼容动态库的绝对路径（例如 `C:\path\to\pdfium.dll`），可替代自动查找。Linux 仅探测标准库路径和解析后的 `soffice` 程序目录（`libpdfium.so` / `libpdfiumlo.so`）。PDFium 为可选依赖，插件不捆绑 DLL 或共享对象。
+2. 找不到可用的 PDFium 时，可回退到 **Poppler** 的 `pdftotext -bbox-layout`。文字坐标用同套工具的 `pdfinfo` 旋转信息校正。将 Poppler 加入 `PATH`，或用 `DOCLENS_PDFTOTEXT_PATH` 指定其可执行文件。Git for Windows 等环境里的同名 Xpdf 命令不提供文字坐标，DocLens 会跳过它。
 3. 两种后端都不可用时，准确格式模式仍可正常渲染、缩放和平移。选字、搜索和复制需要可提取的文本层；不含内嵌文字的扫描件无法搜索，DocLens 不执行 OCR。
+
+### Linux 依赖与复测
+
+- OOXML 解包使用 `unzip`，也可用 libarchive 的 `bsdtar`；GNU `tar` 无法解 ZIP。需要「外部打开」或「显示所在文件夹」时安装 `xdg-utils`。
+- 准确格式使用 LibreOffice 导出，光栅化可选 Poppler（`pdfinfo` + `pdftoppm`）或独立 MuPDF（`mutool pages` + `mutool draw`）。两路按需出图及高清重绘均处理 CropBox 和旋转页；仅有 MuPDF 光栅化时不会获得透明文字层。
+- 运行 `bash tests/linux_wsl.sh /path/to/pragtical /path/to/作品说明书.docx` 可复跑隔离测试（需要两套渲染工具与相容的 UNO）。严格的 19 页样本断言需要匹配的 CJK 字体，可设 `DOCLENS_WSL_FONTS` 指向已有 Windows 字体目录，仅用于测试。也可用 `DOCLENS_WSL_UNO_DEB` 指向匹配版本的 Ubuntu `python3-uno` 包，只解包到临时目录，不安装到系统。设 `DOCLENS_WSL_GUI=1` 追加真实 X11/WSLg 窗口测试；不设则仅为无头 CLI/MockGPU。脚本不打开正式 USERDIR，样本复制到 `/tmp`，日志写入 `/tmp/doclens-wsl-acceptance.log`。
 
 ---
 

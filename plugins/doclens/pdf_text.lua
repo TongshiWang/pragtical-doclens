@@ -1,6 +1,7 @@
 -- Lazy extraction of text from an already-rendered exact-layout PDF.
 -- Units are in reading order; boxes are in displayed, normalized top-left coordinates.
 local common = require "core.common"
+local unix = require "plugins.doclens.unix_tools"
 local pdf_text, Context = {}, {}
 Context.__index = Context
 
@@ -155,11 +156,46 @@ local function load_library(path)
   return api
 end
 
+local capture_cli
+
+local function linux_pdfium()
+  local names = { "libpdfium.so", "libpdfiumlo.so" }
+  local visited = {}
+  local function from(dir)
+    if not dir or visited[dir] then return end
+    visited[dir] = true
+    for _, name in ipairs(names) do
+      local path = dir .. "/" .. name
+      local api = is_file(path) and load_library(path)
+      if api then return api end
+    end
+  end
+  local triplet = ({x64="x86_64-linux-gnu", arm64="aarch64-linux-gnu", x86="i386-linux-gnu"})[ffi.arch]
+  if triplet then
+    local api = from("/usr/lib/" .. triplet)
+    if api then return api end
+  end
+  for _, dir in ipairs({"/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/lib/libreoffice/program",
+      "/usr/lib64/libreoffice/program", "/usr/local/lib/libreoffice/program"}) do
+    local api = from(dir)
+    if api then return api end
+  end
+  local soffice = unix.soffice()
+  if soffice then
+    local dir = unix.program_dir(soffice, function(path)
+      local status, resolved = capture_cli({}, {"readlink", "-f", "--", path}, 2)
+      if status == 0 then return resolved:gsub("[\r\n]+$", "") end
+    end)
+    return from(dir)
+  end
+end
+
 local function discover_pdfium(explicit)
   if not ensure_ffi() then return nil end
   if explicit then
     return absolute(explicit) and is_file(explicit) and load_library(explicit) or nil
   end
+  if PLATFORM == "Linux" then return linux_pdfium() end
   if not WINDOWS then return load_library("pdfium") end
 
   local function in_dir(dir, name)
@@ -301,7 +337,7 @@ local function stop_process(ctx)
   pcall(proc.wait, proc, 100)
 end
 
-local function capture_cli(ctx, argv)
+capture_cli = function(ctx, argv, timeout)
   local ok, proc = pcall(process.start, argv, {
     stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_PIPE, stderr = process.REDIRECT_PIPE,
     env = { LC_ALL = "C" },
@@ -327,7 +363,7 @@ local function capture_cli(ctx, argv)
     end
     if exited ~= nil and drained then break end
     exited = proc:wait(0)
-    if system.get_time() - started >= TIMEOUT then stop_process(ctx); return nil, "PDF tool timed out" end
+    if system.get_time() - started >= (timeout or TIMEOUT) then stop_process(ctx); return nil, "PDF tool timed out" end
     if exited == nil or not drained then
       pause(drained and 0.01 or 0)
       if ctx.closed then return nil, "closed" end

@@ -4,6 +4,7 @@ local common = require "core.common"
 local config = require "core.config"
 local json = require "core.json"
 local word_worker = require "plugins.doclens.word_worker"
+local unix = require "plugins.doclens.unix_tools"
 
 local backend = {}
 
@@ -15,6 +16,9 @@ local CACHE_ROOT = USERDIR .. PATHSEP .. "cache" .. PATHSEP .. "doclens"
 local HELPER_PS1 = USERDIR .. "/plugins/doclens/helpers/win_render.ps1"
 local WIN_PDF_WORKER_PS1 = USERDIR .. "/plugins/doclens/helpers/win_pdf_worker.ps1"
 local WORKER_IDLE_TIMEOUT_SEC = 45
+-- Linux/Unix metadata made before CropBox/rotation fixes must be rebuilt once.
+-- Keep the Windows v3 contract and all source fingerprints intact.
+local UNIX_LAYOUT_VERSION = PLATFORM ~= "Windows" and 1 or nil
 
 local job_seq = 0
 local function next_id(prefix)
@@ -653,7 +657,8 @@ function backend.shutdown_worker()
   if active and active.cancel_file and active.proc then
     -- Let the disposable exporter observe cancellation and close its
     -- read-only document before the host drops the pipes.
-    pcall(active.proc.wait, active.proc, 5000)
+    local ok, status = pcall(active.proc.wait, active.proc, 5000)
+    if ok and status ~= nil and active.unix_work_dir then rm_rf(active.unix_work_dir) end
   end
   shutdown_pdf_worker()
 end
@@ -1228,16 +1233,110 @@ local function run_cmd_capture_stdout(argv, timeout_ms, handle)
 end
 
 local function find_unix_converter(pref)
-  local tools = { "soffice", "libreoffice" }
-  if pref == "libreoffice" or pref == "auto" then
-    for _, t in ipairs(tools) do
-      local proc = process.start({ "which", t })
-      if proc and wait_proc_cancellable(proc, 3000, nil) == 0 then
-        return t
+  if pref == "libreoffice" or pref == "auto" then return unix.soffice() end
+end
+
+local function run_unix_conversion(soffice, path, format, work, timeout_ms, handle)
+  if handle.cancelled then return nil, "cancelled" end
+  local p, err = process.start({
+    soffice, "--headless", "--norestore", "--nofirststartwizard",
+    "-env:UserInstallation=" .. unix.file_uri(work .. "/profile"),
+    "--convert-to", format, "--outdir", work, path,
+  })
+  if not p then return nil, err end
+  return wait_proc_cancellable(p, timeout_ms, handle)
+end
+
+local function wait_unix_uno(proc, handle, timeout_ms)
+  -- The helper owns a separate group. Give it time to kill its group before
+  -- reaping the helper itself, including when a native UNO call is blocked.
+  handle.proc = proc
+  local deadline = system.get_time() + timeout_ms / 1000
+  local grace
+  repeat
+    local rc = proc:wait(0)
+    if rc ~= nil then handle.proc = nil; return rc end
+    local now = system.get_time()
+    if not grace and (handle.cancelled or now >= deadline) then
+      atomic_write_file(handle.cancel_file, "cancel")
+      grace = now + 4
+    elseif grace and now >= grace then
+      pcall(proc.kill, proc)
+      pcall(proc.wait, proc, 500)
+      handle.proc = nil
+      return nil
+    end
+    yield_wait(.02)
+  until false
+end
+
+local function try_unix_uno(soffice, path, output, work, deadline, handle)
+  local helper = USERDIR .. "/plugins/doclens/helpers/lo_toc_export.py"
+  if not unix.is_file(helper) then return end
+  local candidates = {}
+  if PLATFORM == "Linux" then
+    local dir = unix.program_dir(soffice, function(exe)
+      local rc, resolved = run_cmd_capture_stdout({ "readlink", "-f", "--", exe }, 2000, handle)
+      return rc == 0 and resolved:gsub("[\r\n]+$", "") or nil
+    end)
+    if dir then
+      for _, name in ipairs({ "python", "python3" }) do
+        local python = dir .. "/" .. name
+        if unix.is_file(python) then candidates[#candidates+1] = python end
       end
     end
   end
-  return nil
+  local python = unix.find_program("python3")
+  if python then candidates[#candidates+1] = python end
+  for _, executable in ipairs(candidates) do
+    local ms = math.min(40000, math.floor((deadline - system.get_time()) * 1000))
+    if handle.cancelled or ms <= 0 then return end
+    local private = work .. "/uno"
+    common.mkdirp(private)
+    local pdf, meta = private .. "/export.pdf", private .. "/anchors.json"
+    handle.cancel_file = private .. "/cancel"
+    local proc = process.start({ executable, "-I", helper, soffice, path, pdf,
+      unix.file_uri(private .. "/profile"), meta, handle.cancel_file, tostring(ms / 1000) }, {
+      stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD,
+    })
+    local rc = proc and wait_unix_uno(proc, handle, ms)
+    handle.cancel_file = nil
+    local metadata = not handle.cancelled and rc == 0 and read_json(meta)
+    local ok = metadata and type(metadata.anchors) == "table" and os.rename(pdf, output)
+    rm_rf(private)
+    if ok then return metadata.anchors end
+  end
+end
+
+local function unix_export_pdf(soffice, path, out_pdf, timeout_ms, handle)
+  local work = common.dirname(out_pdf) .. "/lo_" .. next_id("u")
+  common.mkdirp(work)
+  handle.unix_work_dir = work
+  local deadline = system.get_time() + (timeout_ms or 120000) / 1000
+  local ext = path:lower():match("%.([^./]+)$")
+  local anchors
+  if ext == "doc" or ext == "docx" then
+    anchors = try_unix_uno(soffice, path, out_pdf, work, deadline, handle)
+  end
+  local ok, err = anchors ~= nil, nil
+  local remaining = math.floor((deadline - system.get_time()) * 1000)
+  if not ok and not handle.cancelled and remaining > 0 then
+    local rc, reason = run_unix_conversion(soffice, path, "pdf", work, remaining, handle)
+    err = reason
+    if rc == 0 then
+      for _, name in ipairs(system.list_dir(work) or {}) do
+        if name:lower():match("%.pdf$") then
+          ok, err = os.rename(work .. "/" .. name, out_pdf)
+          break
+        end
+      end
+    end
+  end
+  rm_rf(work)
+  handle.unix_work_dir = nil
+  if handle.cancelled then return nil, "cancelled" end
+  if ok then return { anchors = anchors, export_mode = anchors and "libreoffice_uno" or nil } end
+  return nil, err or "LibreOffice PDF conversion failed."
 end
 
 local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, opts, handle)
@@ -1245,6 +1344,7 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, op
   common.mkdirp(pages_dir)
   local pdf_path = is_pdf and path or out_pdf
   local used_backend = "pdf_native"
+  local exported
 
   if opts.on_progress then
     pcall(opts.on_progress, { event = "stage", stage = is_pdf and "pdf_ready" or "exporting_pdf", percent = is_pdf and 30 or 20 })
@@ -1255,41 +1355,9 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, op
     if not soffice then
       return nil, "LibreOffice (soffice) is required for Exact Layout mode on this OS."
     end
-    local tmp_out = common.dirname(out_pdf) .. PATHSEP .. "lo_" .. next_id("u")
-    local lo_prof = tmp_out .. "_prof"
-    common.mkdirp(tmp_out)
-    common.mkdirp(lo_prof)
-    local lo_uri = "file://" .. lo_prof:gsub(" ", "%%20")
-    local p, err = process.start({
-      soffice, "--headless", "--norestore", "--nofirststartwizard", "-env:UserInstallation=" .. lo_uri, "--convert-to", "pdf", "--outdir", tmp_out, path
-    })
-    if not p then
-      rm_rf(tmp_out)
-      rm_rf(lo_prof)
-      return nil, err
-    end
-    local rc, werr = wait_proc_cancellable(p, 120000, handle)
-    if rc ~= 0 then
-      rm_rf(tmp_out)
-      rm_rf(lo_prof)
-      return nil, werr == "cancelled" and "cancelled" or "LibreOffice PDF conversion failed."
-    end
-    local produced
-    for _, name in ipairs(system.list_dir(tmp_out) or {}) do
-      if name:lower():match("%.pdf$") then
-        produced = tmp_out .. PATHSEP .. name
-        break
-      end
-    end
-    if not produced then
-      rm_rf(tmp_out)
-      rm_rf(lo_prof)
-      return nil, "LibreOffice produced no PDF file."
-    end
-    pcall(os.remove, out_pdf)
-    os.rename(produced, out_pdf)
-    rm_rf(tmp_out)
-    rm_rf(lo_prof)
+    local err
+    exported, err = unix_export_pdf(soffice, path, out_pdf, opts.timeout_ms, handle)
+    if not exported then return nil, err end
     used_backend = "libreoffice"
     if opts.on_progress then
       pcall(opts.on_progress, { event = "stage", stage = "pdf_ready", percent = 55 })
@@ -1300,7 +1368,7 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, op
 
   local dpi = tostring(math.floor(96 * (tonumber(scale) or 1.5)))
   local p_ppm = process.start({
-    "pdftoppm", "-png", "-r", dpi, pdf_path, pages_dir .. PATHSEP .. "page"
+    "pdftoppm", "-png", "-cropbox", "-r", dpi, pdf_path, pages_dir .. PATHSEP .. "page"
   })
   local rc_ppm = p_ppm and wait_proc_cancellable(p_ppm, 120000, handle)
   if rc_ppm ~= 0 then
@@ -1326,6 +1394,8 @@ local function run_unix_render(path, out_pdf, pages_dir, scale, is_pdf, pref, op
   return {
     ok = true,
     backend = used_backend,
+    export_mode = exported and exported.export_mode,
+    anchors = exported and exported.anchors,
     pdf_path = pdf_path,
     page_count = #pngs,
     pages = pngs,
@@ -1351,6 +1421,9 @@ end
 
 local function ensure_dir_signature(dir_path, expected_sig)
   common.mkdirp(dir_path)
+  if UNIX_LAYOUT_VERSION then
+    expected_sig = "unix-layout-" .. UNIX_LAYOUT_VERSION .. ":" .. (expected_sig or "")
+  end
   if not expected_sig or expected_sig == "" then return end
   local sig_path = dir_path .. PATHSEP .. ".doclens_sig"
   local fh = io.open(sig_path, "rb")
@@ -1369,6 +1442,7 @@ end
 local function is_valid_pdf_meta(meta, expected_sig, pdf_file, expected_markup)
   if type(meta) ~= "table" or meta.ready ~= true then return false end
   if meta.schema_version ~= backend.CACHE_SCHEMA_VERSION then return false end
+  if UNIX_LAYOUT_VERSION and meta.unix_layout_version ~= UNIX_LAYOUT_VERSION then return false end
   if meta.signature ~= expected_sig then return false end
   if (meta.include_markup == true) ~= (expected_markup == true) then return false end
   if type(meta.page_count) ~= "number" or meta.page_count <= 0 then return false end
@@ -1424,28 +1498,33 @@ local function unix_inspect_pdf_sizes(pdf_path, handle)
   if #page_sizes == 0 and not (handle and handle.cancelled) then
     local mrc, mout = run_cmd_capture_stdout({ "mutool", "pages", pdf_path }, 30000, handle)
     if mrc == 0 and mout and mout ~= "" then
-      local cur_pnum, crop_box, media_box
+      local cur_pnum, crop_box, media_box, rotation
+      local function finish_page()
+        local box = crop_box or media_box
+        if cur_pnum and box then
+          local w, h = box.w, box.h
+          if rotation % 180 == 90 then w, h = h, w end
+          page_sizes[cur_pnum] = { page = cur_pnum, w = w, h = h }
+        end
+        cur_pnum = nil
+      end
       for line in mout:gmatch("[^\r\n]+") do
         local pn = line:match('<page%s+pagenum="(%d+)"')
         if pn then
+          finish_page()
           cur_pnum = tonumber(pn)
-          crop_box, media_box = nil, nil
+          crop_box, media_box, rotation = nil, nil, 0
         elseif cur_pnum and line:find("<CropBox", 1, true) then
           crop_box = parse_mutool_box_attrs(line) or crop_box
         elseif cur_pnum and line:find("<MediaBox", 1, true) then
           media_box = parse_mutool_box_attrs(line) or media_box
+        elseif cur_pnum and line:find("<Rotate", 1, true) then
+          rotation = tonumber(line:match('%sv="(-?%d+)"')) or 0
         elseif cur_pnum and line:find("</page>", 1, true) then
-          local box = crop_box or media_box
-          if box then
-            page_sizes[cur_pnum] = { page = cur_pnum, w = box.w, h = box.h }
-          end
-          cur_pnum = nil
+          finish_page()
         end
       end
-      if cur_pnum and not page_sizes[cur_pnum] then
-        local box = crop_box or media_box
-        if box then page_sizes[cur_pnum] = { page = cur_pnum, w = box.w, h = box.h } end
-      end
+      finish_page()
     end
   end
 
@@ -1851,6 +1930,7 @@ function backend.prepare_pdf(path, opts, callback)
         end
       end
     else
+      local exported
       if not is_pdf then
         local soffice = find_unix_converter(pref or "auto")
         if not soffice then
@@ -1862,49 +1942,25 @@ function backend.prepare_pdf(path, opts, callback)
           if not handle.cancelled then callback(nil, qerr or "cancelled") end
           return
         end
-        local tmp_out = doc_cache .. PATHSEP .. "lo_" .. next_id("u")
-        local lo_prof = tmp_out .. "_prof"
-        common.mkdirp(tmp_out)
-        common.mkdirp(lo_prof)
-        local lo_uri = "file://" .. lo_prof:gsub(" ", "%%20")
         if opts.on_progress then
           pcall(opts.on_progress, { event = "stage", stage = "exporting_pdf", indeterminate = true })
         end
-        local p, perr = process.start({
-          soffice, "--headless", "--norestore", "--nofirststartwizard", "-env:UserInstallation=" .. lo_uri, "--convert-to", "pdf", "--outdir", tmp_out, path
-        })
-        local rc = p and wait_proc_cancellable(p, 120000, handle)
+        local ok, data, msg = pcall(unix_export_pdf, soffice, path, out_pdf, opts.timeout_ms, handle)
         release_office_slot(handle)
-        if handle.cancelled then
-          rm_rf(tmp_out)
-          rm_rf(lo_prof)
+        if handle.cancelled then return end
+        if not ok or not data then
+          callback(nil, (not ok and tostring(data)) or msg or "LibreOffice PDF conversion failed.")
           return
         end
-        if rc == 0 then
-          local produced
-          for _, name in ipairs(system.list_dir(tmp_out) or {}) do
-            if name:lower():match("%.pdf$") then
-              produced = tmp_out .. PATHSEP .. name
-              break
-            end
-          end
-          if produced then
-            pcall(os.remove, out_pdf)
-            os.rename(produced, out_pdf)
-          end
-        end
-        rm_rf(tmp_out)
-        rm_rf(lo_prof)
-        if not system.get_file_info(out_pdf) then
-          callback(nil, perr or "LibreOffice PDF conversion failed.")
-          return
-        end
+        exported = data
       end
       res = unix_inspect_pdf_sizes(out_pdf, handle)
       if not res then
         err = "Failed to inspect PDF page dimensions (install poppler-utils or mupdf-tools)."
       end
-      if not is_pdf and res then res.backend = "libreoffice" end
+      if res and exported then
+        res.backend, res.export_mode, res.anchors = "libreoffice", exported.export_mode, exported.anchors
+      end
     end
 
     if handle.cancelled then return end
@@ -1912,6 +1968,7 @@ function backend.prepare_pdf(path, opts, callback)
       local meta = {
         ready = true,
         schema_version = backend.CACHE_SCHEMA_VERSION,
+        unix_layout_version = UNIX_LAYOUT_VERSION,
         signature = sig,
         backend = res.backend or (is_pdf and "pdf_native" or pref),
         export_mode = res.export_mode,
@@ -2089,8 +2146,9 @@ function backend.render_pages(pdf_path, doc_path, opts, callback)
         local ps = tostring(pnum)
         local ok_render = false
         local ppm_args = is_zoom
-          and { "pdftoppm", "-png", "-singlefile", "-f", ps, "-l", ps, "-scale-to-x", tostring(q_w), "-scale-to-y", "-1", pdf_path, stem }
-          or  { "pdftoppm", "-png", "-singlefile", "-f", ps, "-l", ps, "-r", dpi, pdf_path, stem }
+          and { "pdftoppm", "-png", "-cropbox", "-singlefile", "-f", ps, "-l", ps,
+            "-scale-dimension-before-rotation", "-scale-to-x", tostring(q_w), "-scale-to-y", "-1", pdf_path, stem }
+          or  { "pdftoppm", "-png", "-cropbox", "-singlefile", "-f", ps, "-l", ps, "-r", dpi, pdf_path, stem }
         local p_ppm = process.start(ppm_args)
         if p_ppm and wait_proc_cancellable(p_ppm, 60000, handle) == 0 and system.get_file_info(stem .. ".png") then
           pcall(os.remove, out_png)
@@ -2163,6 +2221,7 @@ function backend.prepare_exact(path, opts, callback)
     if cached and cached.ready == true
        and cached.schema_version == backend.CACHE_SCHEMA_VERSION
        and cached.signature == sig
+       and (not UNIX_LAYOUT_VERSION or cached.unix_layout_version == UNIX_LAYOUT_VERSION)
        and check_pages_exist(cached.pages)
     then
       cached.cache_hit = true
@@ -2254,6 +2313,7 @@ function backend.prepare_exact(path, opts, callback)
     if res and res.ok then
       res.ready = true
       res.schema_version = backend.CACHE_SCHEMA_VERSION
+      res.unix_layout_version = UNIX_LAYOUT_VERSION
       res.signature = sig
       res.scale = scale
       res.include_markup = include_markup
@@ -2381,18 +2441,11 @@ local function convert_office_intermediate(path, opts, spec, callback)
         return
       end
       local tmp_dir = doc_cache .. PATHSEP .. spec.tmp_prefix .. "_" .. next_id("conv")
-      local lo_prof = tmp_dir .. "_prof"
       common.mkdirp(tmp_dir)
-      common.mkdirp(lo_prof)
-      local lo_uri = "file://" .. lo_prof:gsub(" ", "%%20")
-      local p = process.start({
-        soffice, "--headless", "--norestore", "--nofirststartwizard", "-env:UserInstallation=" .. lo_uri, "--convert-to", spec.unix_fmt, "--outdir", tmp_dir, path
-      })
-      local rc = p and wait_proc_cancellable(p, 120000, handle)
+      local rc, reason = run_unix_conversion(soffice, path, spec.unix_fmt, tmp_dir, opts.timeout_ms or 120000, handle)
       release_office_slot(handle)
       if handle.cancelled then
         rm_rf(tmp_dir)
-        rm_rf(lo_prof)
         return
       end
       if rc == 0 then
@@ -2404,13 +2457,9 @@ local function convert_office_intermediate(path, opts, spec, callback)
             break
           end
         end
-        if produced then
-          pcall(os.remove, out_file)
-          os.rename(produced, out_file)
-        end
+        local installed = produced and os.rename(produced, out_file)
         rm_rf(tmp_dir)
-        rm_rf(lo_prof)
-        local finfo = system.get_file_info(out_file)
+        local finfo = installed and system.get_file_info(out_file)
         if finfo and finfo.type == "file" and (finfo.size or 0) > 0 then
           write_json_atomic(meta_file, {
             ready = true,
@@ -2425,9 +2474,8 @@ local function convert_office_intermediate(path, opts, spec, callback)
         end
       else
         rm_rf(tmp_dir)
-        rm_rf(lo_prof)
       end
-      callback(nil, "LibreOffice conversion to ." .. spec.unix_fmt .. " failed.")
+      callback(nil, reason or "LibreOffice conversion to ." .. spec.unix_fmt .. " failed.")
     end
   end)
 

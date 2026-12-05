@@ -2606,6 +2606,24 @@ function DocLensView:update_scrollbar()
   update(self.h_scrollbar, self.exact_content_w or 0, self.scroll.x, w)
 end
 
+function DocLensView.open_in_system(path)
+  if not path or path == "" then return false end
+  if PLATFORM ~= "Linux" then return common.open_in_system(path) end
+  -- The host's generic launcher uses shell formatting. Pass the path as one
+  -- literal argument instead, including spaces, quotes and shell metacharacters.
+  local opener = require("plugins.doclens.unix_tools").find_program("xdg-open")
+  if not opener then
+    core.error("Install xdg-utils (xdg-open) to open files outside Pragtical.")
+    return false
+  end
+  local p, err = process.start({opener, system.absolute_path(path) or path}, {
+    detach = true, stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD,
+    stderr = process.REDIRECT_DISCARD,
+  })
+  if not p then core.error("Could not start xdg-open: %s", tostring(err or "unknown error")) end
+  return p ~= nil
+end
+
 function DocLensView.open_with_other_app(path)
   if not path or path == "" then return end
   if PLATFORM == "Windows" then
@@ -2616,7 +2634,7 @@ function DocLensView.open_with_other_app(path)
       stderr = process.REDIRECT_DISCARD,
     })
   else
-    common.open_in_system(path)
+    return DocLensView.open_in_system(path)
   end
 end
 
@@ -2637,7 +2655,7 @@ function DocLensView.reveal_in_folder(path)
     })
   else
     local dir = common.dirname(path) or path
-    common.open_in_system(dir)
+    return DocLensView.open_in_system(dir)
   end
 end
 

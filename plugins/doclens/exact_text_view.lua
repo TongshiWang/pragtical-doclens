@@ -302,6 +302,17 @@ function Text:go(match)
   v:schedule_viewport_render(true)
   core.redraw = true
 end
+local function cut_ratio(run, byte)
+  local o = run.offsets
+  if not o then return byte <= run.a and 0 or 1 end
+  local target = byte - run.a + 1
+  local lo, hi = 1, #o
+  while lo < hi do
+    local mid = math.floor((lo + hi) / 2)
+    if o[mid] < target then lo = mid+1 else hi = mid end
+  end
+  return (lo-1) / math.max(1, #o-1)
+end
 function Text:index_page(index)
   local f,l = self.find, self:layer(index)
   if not f.needle or f.scanned[index] or not l then return end
@@ -314,7 +325,11 @@ function Text:index_page(index)
     while l.runs[j] and l.runs[j].b <= a do j = j+1 end
     local run = l.runs[j]
     if run and run.a <= b then
-      matches[#matches+1] = {page=index, a=a, b=b+1, x=(run.x0+run.x1)/2, y=(run.y0+run.y1)/2}
+      -- Poppler may return a single box for most of a CJK line. At high
+      -- zoom the center of that box can leave the matched glyphs offscreen.
+      local center = (cut_ratio(run, a) + cut_ratio(run, b+1)) / 2
+      matches[#matches+1] = {page=index, a=a, b=b+1,
+        x=run.x0 + (run.x1-run.x0)*center, y=(run.y0+run.y1)/2}
     end
   end
   f.by_page[index] = matches
@@ -340,17 +355,6 @@ function Text:step(delta)
   local n = delta > 0 and 0 or 1
   for i,m in ipairs(f.results) do if m == f.current then n = i; break end end
   self:go(f.results[(n+delta-1)%#f.results+1])
-end
-local function cut_ratio(run, byte)
-  local o = run.offsets
-  if not o then return byte <= run.a and 0 or 1 end
-  local target = byte - run.a + 1
-  local lo, hi = 1, #o
-  while lo < hi do
-    local mid = math.floor((lo + hi) / 2)
-    if o[mid] < target then lo = mid+1 else hi = mid end
-  end
-  return (lo-1) / math.max(1, #o-1)
 end
 function Text:draw_page(index, x, y, w, h)
   local l = self:layer(index)

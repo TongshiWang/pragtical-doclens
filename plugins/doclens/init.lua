@@ -213,7 +213,7 @@ command.add(active_doclens, {
   ["doclens:next-page"] = function(v) v:next_page() end,
   ["doclens:prev-page"] = function(v) v:prev_page() end,
   ["doclens:open-external"] = function(v)
-    if v.path then common.open_in_system(v.path) end
+    if v.path then DocLensView.open_in_system(v.path) end
   end,
   ["doclens:open-with"] = function(v)
     if v.path then DocLensView.open_with_other_app(v.path) end

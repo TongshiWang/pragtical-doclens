@@ -1,6 +1,6 @@
-"""Windows TOC integration: py -3.11 -m pip install pypdfium2 (test only).
-Run: py -3.11 tests/test_toc.py PORTABLE SAMPLE.docx
-PORTABLE must have the test plugin and an isolated user directory; never the installed app.
+"""TOC integration in a disposable portable Pragtical.
+Windows: py -3.11 tests/test_toc.py PORTABLE SAMPLE.docx (requires pypdfium2).
+Linux: tests/linux_wsl.sh supplies the private portable install, UNO and Poppler.
 """
 import argparse
 from contextlib import closing
@@ -17,7 +17,9 @@ import unicodedata
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-import pypdfium2
+WINDOWS = os.name == 'nt'
+if WINDOWS:
+    import pypdfium2
 
 NS = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
 ERROR = re.compile(r'未定义书签|Bookmark not defined', re.I)
@@ -48,12 +50,19 @@ def export(portable, path, engine, result, *, stale=False, scroll=False, toc_fir
                DOCLENS_TOC_CHECK_SCROLL='1' if scroll else '0',
                DOCLENS_TOC_FIRST='1' if toc_first else '0')
     result.unlink(missing_ok=True)
-    subprocess.run([str(portable / 'pragtical.com'), 'run', str(Path(__file__).with_suffix('.lua'))],
+    if not WINDOWS:
+        env['DOCLENS_TOC_REQUIRE_UNO'] = '1'
+    exe = 'pragtical.com' if WINDOWS else 'pragtical'
+    subprocess.run([str(portable / exe), 'run', str(Path(__file__).resolve().with_suffix('.lua'))],
                    env=env, cwd=portable, check=True, timeout=170)
     return json.loads(result.read_text(encoding='utf-8-sig'))
 
 
 def get_pages(meta):
+    if not WINDOWS:
+        text = subprocess.check_output(['pdftotext', '-layout', '-enc', 'UTF-8', meta['pdf_path'], '-'],
+                                       encoding='utf-8', timeout=30)
+        return [page.splitlines() for page in text.rstrip('\f').split('\f')]
     pages = []
     with pypdfium2.PdfDocument(meta['pdf_path']) as pdf:
         for page in pdf:
@@ -64,7 +73,8 @@ def get_pages(meta):
 
 def verify_sample(meta, titles, toc_index=1):
     pages = get_pages(meta)
-    broken = sum(len(ERROR.findall(line)) for line in pages[toc_index])
+    checked = [pages[toc_index]] if WINDOWS else pages
+    broken = sum(len(ERROR.findall(line)) for page in checked for line in page)
     assert not broken, f'page {toc_index + 1} contains {broken} broken TOC references'
     toc, toc_end = {}, 0
     for i, line in enumerate(pages[toc_index]):
@@ -143,7 +153,7 @@ def make_standard(path, soffice):
         z.writestr('word/document.xml', f'<w:document xmlns:w="{w}"><w:body>{toc}{body}<w:sectPr/>'
                    '</w:body></w:document>')
     # Genuine Word 97 binary fixture, not a DOCX with a renamed suffix.
-    with tempfile.TemporaryDirectory(prefix='dl_fixture_') as profile:
+    with tempfile.TemporaryDirectory(prefix='dl_fixture_', dir=None if WINDOWS else path.parent) as profile:
         subprocess.run([str(soffice), '-env:UserInstallation=' + Path(profile).as_uri(), '--headless',
                         '--norestore', '--convert-to', 'doc:MS Word 97', '--outdir', str(path.parent), str(path)],
                        check=True, timeout=45)
@@ -166,29 +176,39 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('portable', type=Path)
     parser.add_argument('sample', type=Path)
-    parser.add_argument('--soffice', default=shutil.which('soffice.exe') or r'D:\LibreOffice\program\soffice.exe', type=Path)
+    default_lo = (shutil.which('soffice.exe') or r'D:\LibreOffice\program\soffice.exe') if WINDOWS else shutil.which('soffice')
+    parser.add_argument('--soffice', default=default_lo, type=Path)
     args = parser.parse_args()
     portable, source = args.portable.resolve(), args.sample.resolve()
     assert any(p.startswith('doclens-') for p in portable.parts), 'Use a doclens-* disposable portable directory'
-    install = (Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'Pragtical').resolve()
-    assert portable != install and install not in portable.parents
+    if WINDOWS:
+        install = (Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'Pragtical').resolve()
+        assert portable != install and install not in portable.parents
+    else:
+        assert portable.is_relative_to('/tmp') and source.is_relative_to('/tmp'), 'use a private copy in /tmp'
+    assert args.soffice, 'LibreOffice (soffice) is required'
     original = hashlib.sha256(source.read_bytes()).hexdigest()
     titles = sample_titles(source)
     failures = []
     with tempfile.TemporaryDirectory(prefix='toc-', dir=portable / 'user') as tmp:
         make_standard(Path(tmp) / 'standard.docx', args.soffice)
-        for engine in ('word', 'libreoffice'):
+        for engine in (('word', 'libreoffice') if WINDOWS else ('libreoffice',)):
             path = Path(tmp) / f'{engine}-sample.docx'
             shutil.copyfile(source, path)
             try:
                 meta = export(portable, path, engine, Path(tmp) / f'{engine}.json', scroll=True)
                 rows, anchors, pages = verify_sample(meta, titles)
+                if not WINDOWS:
+                    assert (rows, anchors, pages) == (26, 26, 19), (rows, anchors, pages)
                 assert hashlib.sha256(path.read_bytes()).hexdigest() == original
                 print(f'PASS {engine}: page 2: 0 undefined bookmarks; {rows}/{rows} labels; '
                       f'{rows} verified anchors ({anchors} total); {pages} pages', flush=True)
                 if engine == 'word':
                     verify_sample(export(portable, path, engine, Path(tmp) / 'v3.json', stale=True), titles)
                     print('PASS v2 cache rejected, v3 regenerated without force', flush=True)
+                if not WINDOWS:
+                    verify_sample(export(portable, path, engine, Path(tmp) / 'migrated.json', stale=True), titles)
+                    print('PASS old Linux v3 cache without layout marker was regenerated', flush=True)
                 first = Path(tmp) / f'{engine}-toc-first.docx'
                 remove_sample_cover(source, first)
                 before = first.read_bytes()
