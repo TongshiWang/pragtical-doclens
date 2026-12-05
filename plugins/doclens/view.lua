@@ -27,21 +27,19 @@ local global_evicted_since_gc = 0
 local global_canvas_evictions = 0
 local global_budget_override_bytes = nil
 
-local word_tab_epoch = 0
+local view_epoch = 0
 local function is_word_tab(view)
   return exact_backend.word_runtime_supports(view.path, view:get_config().exact_backend or "auto")
 end
 
-local function arm_word_release()
-  word_tab_epoch = word_tab_epoch + 1
-  local epoch = word_tab_epoch
-  for _, v in ipairs(active_views) do if is_word_tab(v) then return end end
+local function arm_worker_release()
+  if #active_views ~= 0 then return end
+  local epoch = view_epoch
   core.add_thread(function()
     coroutine.yield(4)
-    while epoch == word_tab_epoch do
-      for _, v in ipairs(active_views) do if is_word_tab(v) then return end end
-      if exact_backend.retire_idle_word_runtime() then return end
-      coroutine.yield(.2)
+    while epoch == view_epoch and #active_views == 0 do
+      if exact_backend.retire_idle_workers() then return end
+      coroutine.yield(.10)
     end
   end)
 end
@@ -51,7 +49,7 @@ local function register_active_view(view)
     if v == view then return end
   end
   active_views[#active_views + 1] = view
-  if is_word_tab(view) then word_tab_epoch = word_tab_epoch + 1 end
+  view_epoch = view_epoch + 1
 end
 
 local function unregister_active_view(view)
@@ -116,6 +114,7 @@ local function safe_lower(s)
 end
 
 local exact_zh = {
+  ["Exact Layout text layer is disabled in DocLens settings."] = "准确格式文字层已在 DocLens 设置中关闭。",
   ["Pan"] = "拖动", ["Select Text"] = "选字", ["Fullscreen"] = "全屏", ["Exit Fullscreen"] = "退出全屏",
   ["Exporting full document…"] = "完整文档导出中…",
   ["Find in document"] = "在文档中查找", ["PDF text unavailable — install PDFium or pdftotext"] = "无 PDF 文本提取器，请安装 PDFium 或 pdftotext",
@@ -376,7 +375,7 @@ function DocLensView:dispose()
   self:cancel_active_tasks()
   self:release_all_canvases()
   unregister_active_view(self)
-  if is_word_tab(self) then arm_word_release() end
+  arm_worker_release()
   exact_backend.release_cache_dir(self.path)
   if self.exact_pdf_path and not self._exact_slice_only then
     local still_used = false
@@ -426,7 +425,7 @@ function DocLensView:exact_text_signature()
 end
 
 function DocLensView:ensure_exact_text()
-  if self.mode ~= "exact" or not self.exact_ready then return end
+  if self:get_config().exact_text_layer == false or self.mode ~= "exact" or not self.exact_ready then return end
   if not self.exact_text then
     local cfg = self:get_config()
     local path = not self._exact_slice_only and self.exact_pdf_path or nil
@@ -435,7 +434,7 @@ function DocLensView:ensure_exact_text()
       signature = path and self:exact_text_signature(),
       pdfium_path = cfg.pdfium_path,
       -- Explicit requests can bypass idle, but never the first real frame.
-      can_start = function() return self._exact_text_presented end,
+      can_start = function() return self:get_config().exact_text_layer ~= false and self._exact_text_presented end,
     })
   end
   return self.exact_text
@@ -443,7 +442,28 @@ end
 
 local EXACT_TEXT_IDLE = 0.35
 
+function DocLensView:drop_exact_text()
+  if not self.exact_text then return end
+  self:close_exact_search()
+  self.exact_text:close()
+  self.exact_text = nil
+  self._exact_text_idle_since = nil
+  core.redraw = true
+end
+
+function DocLensView.update_acceleration_setting(name, enabled)
+  if enabled == true then return end
+  for _, view in ipairs(active_views) do
+    if name == "text_layer" then view:drop_exact_text()
+    elseif name == "preload" and view.mode == "reading" then view:cancel_exact_preload() end
+  end
+end
+
 function DocLensView:update_exact_text()
+  if self:get_config().exact_text_layer == false then
+    self:drop_exact_text()
+    return
+  end
   if self._exact_slice_only then return end
   if self.exact_text then
     self.exact_text:visible(self:get_visible_page_indices())
@@ -479,6 +499,10 @@ function DocLensView:update_exact_text()
 end
 
 function DocLensView:open_exact_search()
+  if self:get_config().exact_text_layer == false then
+    core.log(tr("Exact Layout text layer is disabled in DocLens settings."))
+    return
+  end
   local t = self:ensure_exact_text()
   if t then
     local anchor = self:exact_zoom_anchor()
@@ -1989,7 +2013,8 @@ function DocLensView:load_exact_mode(force)
     backend = cfg.exact_backend or "auto",
     force = force,
     include_markup = self.show_revisions == true,
-    word_runtime = cfg.warm_word_runtime ~= false,
+    retain_word_runtime = function() return self:get_config().warm_word_runtime == true end,
+    persist_home_preview_cache = cfg.persist_home_preview_cache == true,
     focus = not self._restored_scroll_y and export_focus(self.pending_scroll_sync) or nil,
     preview_scale = render_scale,
     on_progress = function(ev)
@@ -2678,7 +2703,7 @@ end
 
 function DocLensView:can_preload_exact()
   local cfg = self:get_config()
-  return cfg.preload_exact_in_reading ~= false and cfg.enabled ~= false and not self._disposed
+  return cfg.preload_exact_in_reading == true and cfg.enabled ~= false and not self._disposed
     and core.active_view == self and self.mode == "reading" and not self.deferred_load
     and not self.loading and not self.error_message and not self._restored_scroll_y
     and self.reading_ready and self.md_view and self.md_view:is_ready()
@@ -2734,7 +2759,7 @@ function DocLensView:schedule_exact_preload()
         self._exact_preload_attempt = token
         local h, err = exact_backend.preload_pdf(self.path, {
           backend = self:get_config().exact_backend or "auto",
-          word_runtime = self:get_config().warm_word_runtime ~= false,
+          word_runtime = self:get_config().warm_word_runtime == true,
           include_markup = self.show_revisions == true,
           signature = self.signature,
         }, function(meta)
@@ -2804,15 +2829,21 @@ function DocLensView:update()
     end
   end
 
+  if cfg.preload_exact_in_reading ~= true and self.mode == "reading" and self._exact_preload_attempt then
+    self:cancel_exact_preload()
+  end
+  if cfg.warm_word_runtime ~= true then self._word_warm_gen = nil end
   if is_active and self.mode == "reading" and not self.deferred_load and not self.error_message
-      and cfg.enabled ~= false and cfg.warm_word_runtime ~= false and is_word_tab(self) then
+      and cfg.enabled ~= false and cfg.warm_word_runtime == true and is_word_tab(self) then
     local gen = self.load_generation
     if self._word_warm_gen ~= gen and self._word_warm_pending ~= gen then
       self._word_warm_pending = gen
       core.add_thread(function()
         if self._word_warm_pending == gen then self._word_warm_pending = nil end
         if self._disposed or self.load_generation ~= gen or self.mode ~= "reading" or core.active_view ~= self then return end
-        local _, reason = exact_backend.warm_word_runtime(self.path, self:get_config().exact_backend or "auto")
+        local current = self:get_config()
+        if current.warm_word_runtime ~= true or current.enabled == false then return end
+        local _, reason = exact_backend.warm_word_runtime(self.path, current.exact_backend or "auto")
         if reason ~= "busy" then self._word_warm_gen = gen end
       end)
     end
@@ -2915,10 +2946,12 @@ function DocLensView:build_toolbar_buttons()
     add_btn("fullscreen", full and tr("Exit Fullscreen") or tr("Fullscreen"), full, not self.exact_ready, function()
       self:toggle_fullscreen()
     end)
-    add_btn("pan", self.exact_hand and tr("Pan") or tr("Select Text"), self.exact_hand, not self.exact_ready, function()
-      self.exact_hand = not self.exact_hand
-      core.redraw = true
-    end)
+    if self:get_config().exact_text_layer ~= false then
+      add_btn("pan", self.exact_hand and tr("Pan") or tr("Select Text"), self.exact_hand, not self.exact_ready, function()
+        self.exact_hand = not self.exact_hand
+        core.redraw = true
+      end)
+    end
   end
   if not self.is_pdf then
     add_btn("reading", tr("Reading Mode"), self.mode == "reading", false, function()

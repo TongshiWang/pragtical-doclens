@@ -50,6 +50,7 @@ function Text:layer(index)
 end
 function Text:open_source()
   if self.tried or not self.path or self.closed then return end
+  if self.opts and self.opts.can_start and not self.opts.can_start() then return end
   self.tried = true
   local ok, source = pcall(function()
     return require("plugins.doclens.pdf_text").open(self.path, self.opts)

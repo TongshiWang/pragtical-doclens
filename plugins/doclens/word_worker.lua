@@ -43,6 +43,14 @@ function M.retire_idle()
   return true
 end
 
+function M.retire_transient()
+  if current and not current.retain then M.retire_idle() end
+end
+
+function M.drop_retention()
+  if current then current.retain = false end
+end
+
 function M.supports(path, pref)
   if PLATFORM ~= "Windows" or (pref ~= "auto" and pref ~= "word") then return false end
   local ext = (path:match("%.([^.]+)$") or ""):lower()
@@ -54,6 +62,7 @@ function M.stats()
   local s = current
   local running = s ~= nil and s.proc:running()
   return {running = running, ready = running and s.ready and not s.stopping or false,
+    pid = running and s.proc:pid() or nil,
     owned_pid = running and s.owned_pid or nil, busy = running and s.busy or false,
     assembly = running and s.assembly or nil, last_start_error = last_start_error}
 end
@@ -72,9 +81,12 @@ local function read_message(slot, deadline)
   return nil, "Word runtime timed out"
 end
 
-function M.warm(stop_file)
+function M.warm(stop_file, retain)
   if current and current.stopping then return false, "busy" end
-  if current and current.proc:running() then return true end
+  if current and current.proc:running() then
+    if retain then current.retain = true end
+    return true
+  end
   stop(current)
   last_start_error = nil
   local p, err = process.start({"powershell.exe", "-NoProfile", "-NonInteractive", "-STA",
@@ -83,7 +95,7 @@ function M.warm(stop_file)
     {stdin=process.REDIRECT_PIPE, stdout=process.REDIRECT_PIPE,
     stderr=process.REDIRECT_DISCARD})
   if not p then last_start_error = tostring(err); return false end
-  local s = {proc=p, stop_file=stop_file}
+  local s = {proc=p, stop_file=stop_file, retain=retain == true}
   current = s
   core.add_thread(function()
     local msg, err = read_message(s, system.get_time() + 15)

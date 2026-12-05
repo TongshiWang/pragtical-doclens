@@ -36,14 +36,14 @@ local function note(...)
   log:write(table.concat(pieces, " "), "\n")
 end
 
-local function until_true(label, check)
+local function until_true(label, check, diagnostic)
   local deadline = system.get_time() + 4
   repeat
     if check() then return end
     core.redraw = true
     coroutine.yield(0.02)
   until system.get_time() >= deadline
-  error("timed out: " .. label, 2)
+  error("timed out: " .. label .. (diagnostic and (" (" .. diagnostic() .. ")") or ""), 2)
 end
 
 local function rect(window)
@@ -151,7 +151,16 @@ local function run()
   local divider = split_parent.divider
   local pane_views, other_views = pane.views, other_pane.views
   local hidden_tabs, borderless = config.hide_tabs, config.borderless
-  until_true("initial exact layout", function() return page.target_w and view.size.x > 50 end)
+  -- The host animates split and auxiliary panes after switching/resizing.
+  -- Capture the *settled* embedded layout, not an intermediate SDL frame.
+  local last_layout, stable_since
+  until_true("settled initial exact layout", function()
+    if not page.target_w or view.size.x <= 50 then return false end
+    local layout = geometry(view) .. ":" .. tostring(page.target_w)
+    local now = system.get_time()
+    if layout ~= last_layout then last_layout, stable_since = layout, now end
+    return now - stable_since >= 0.25
+  end)
   local pane_rect, pane_page_w = geometry(view), page.target_w
   local function assert_tree()
     assert(root.root_node == tree and tree:get_node_for_view(view) == pane
@@ -197,6 +206,9 @@ local function run()
   assert(not fullscreen.leave(view) and not fullscreen.is_active(view))
   until_true("original window / pane exact layout", function()
     return rect(window) == normal_rect and geometry(view) == pane_rect and page.target_w == pane_page_w
+  end, function()
+    return ("window %s -> %s, pane %s -> %s, page width %s -> %s"):format(
+      normal_rect, rect(window), pane_rect, geometry(view), pane_page_w, page.target_w)
   end)
   assert(system.get_window_mode(window) == "normal")
   assert_tree()

@@ -56,15 +56,15 @@
 
 打开 **工具 > 设置 > 插件 > DocLens（文档双镜）**，可配置全局画布上限（`global_canvas_memory_budget_mb`，默认 `256 MiB`）、磁盘缓存上限（`disk_cache_limit_mb`，默认 `512 MiB`），以及 `handle_pdf` / `handle_presentations` 接管开关。
 
-**阅读模式下预热准确格式**（`preload_exact_in_reading`，默认 `true`）：活动的阅读标签稳定空闲约 1.25 秒后，DocLens 可静默为尚未命中缓存的 Office 文档准备 PDF。全局同时最多运行一个空闲预热导出；切入准确格式时，直接接入同一在途任务或复用已完成的缓存；若整本导出已开始，不会为获取切片重启 Word。PDF 和未激活的恢复标签不会触发预热。
+**阅读模式后台预导出**（`preload_exact_in_reading`，默认 `false`）：活动阅读标签稳定空闲约 1.25 秒后，可在后台准备尚未命中缓存的 Office PDF。峰值额外私有内存约 **350–450 MiB**（工作集可能更高），参考样本热命中切换可低于 **50 ms**。关闭时阅读模式不启动任何准确格式后台导出。全局同时最多运行一个空闲预热导出；切入准确格式时，直接接入同一在途任务或复用已完成的缓存；若整本导出已开始，不会为获取切片重启 Word。PDF 和未激活的恢复标签不会触发预热。
 
-**预热私有 Word 进程**（`warm_word_runtime`，默认开启）：Windows 上，活动 Office 标签加载阅读模式时并行启动私有 Word。预热本身不打开文档、不导出 PDF；前台准确格式首单也可启动并复用同一实例。未激活的标签不启动 Word。实例在无任务 60 秒、最后一个支持 Word 的标签关闭约 4 秒后，或 Pragtical 退出时释放。一次性转换器仍可作为回退。
+**预热私有 Word 进程**（`warm_word_runtime`，默认 `false`）：启用后，Windows 活动阅读标签可提前启动隔离 Word，额外私有内存约 **220 MiB**（工作集可能更高），参考样本切入准确格式约 **2 秒**。预热本身不打开文档、不导出 PDF。关闭时不由阅读模式启动私有 Worker；前台准确格式仍可使用快速隔离 Worker，Office 任务队列清空即通知退出。一次性转换器仍可回退。已保温的 Word 空闲 60 秒后退出；关闭最后一个 DocLens 标签约 4 秒后，空闲的私有 Word 和 WinRT PDF Worker 都会关闭。
 
 明确打开第 1 页页首时，只导出首页预览。只有确认封面没有域、且通过下一页分节符与后续内容隔开时，才把目录修补移到首页绘制之后；无法确认则先修补。非首页仍按标题或滚动位置定位，可使用两页切片。首屏仅优先光栅化目标页，完整 PDF 保持打印质量与锚点，搜索待完整 PDF 就绪后执行。
 
-如果首页已显示、全本尚未完成便关闭，重新打开未修改的文档时可复用首页预览。预览按内容指纹、后端设置、缓存版本和修订开关隔离，计入磁盘配额；完整 PDF 缓存就绪后清理。
+**持久化首页预览缓存**（`persist_home_preview_cache`，默认 `false`）：仅在启用时，全本导出被中断后才能复用未修改文档的首页预览。缓存按内容指纹、后端、缓存版本和修订开关隔离，计入磁盘配额；完整 PDF 就绪后清理。关闭时不保留 `preview_home_*.pdf`；临时画布以及 Word 与 WinRT 传递所用的临时 PDF、栅格图在导出结束或取消后清理。
 
-运行 `tests/cold_home.ps1 -Pragtical <安装目录> -Sample <19页样本DOCX>` 可在隔离目录中分组统计实际首页绘制的分位数与各阶段耗时。`-DwellRuns` 测试阅读 1.5/3 秒后切换，`-ReadingBaselineRuns` 交错测量阅读首屏，`-Lifecycle` 验证最后标签关闭、空闲与宿主退出清理。
+运行 `tests/cold_home.ps1 -Pragtical <安装目录> -Sample <19页样本DOCX>` 可在隔离目录中分组统计实际首页绘制的分位数与各阶段耗时。`-DwellRuns` 测试阅读 1.5/3 秒后切换，`-ReadingBaselineRuns` 交错测量阅读首屏，`-ResourcePaths` 测试预导出热命中和纯视觉路径，`-Lifecycle` 验证最后标签关闭、空闲与宿主退出清理。
 
 - **默认打开模式 (`default_mode`)**：**阅读模式** *（默认）* / **准确格式模式** / **记住上次使用的模式**
 - **从系统打开方式 / 双击启动时的默认模式 (`os_open_mode`)**：**跟随默认打开模式** *（默认）* / 可单独固定从资源管理器「打开方式」或命令行打开文档时直接进入阅读或准确格式模式。
@@ -75,7 +75,7 @@
 
 ### 可选的 PDF 文本层
 
-准确格式模式可以在 PDF 以及保留文字的 Office 导出页面中选字、复制和搜索。文本提取与页面渲染相互独立：
+**准确格式透明文字层**（`exact_text_layer`，默认 `true`）支持对 PDF 或 Office 导出页面的内嵌文字选字、复制、搜索。关闭后仅显示页面并支持拖拽平移，不加载 PDFium、不探测 `pdftotext`、不写 `pdf-text-*` 缓存；按 `Ctrl+F` 会提示文字层已关闭。启用时，文本提取与页面渲染相互独立：
 
 1. DocLens 优先通过 LuaJIT FFI 加载本机兼容的 **PDFium**。将 `config.plugins.doclens.pdfium_path` 设为兼容动态库的绝对路径（例如 `C:\path\to\pdfium.dll`），可替代自动查找。PDFium 为可选依赖，插件不捆绑 DLL。
 2. 找不到可用的 PDFium 时，可回退到 **Poppler** 的 `pdftotext -bbox-layout`。将 Poppler 加入 `PATH`，或用 `DOCLENS_PDFTOTEXT_PATH` 指定其可执行文件。Git for Windows 等环境里的同名 Xpdf 命令不提供文字坐标，DocLens 会跳过它。

@@ -7,8 +7,9 @@ local case = assert(os.getenv("DOCLENS_TEST_COLD_CASE"))
 config.plugins.ipc = false
 config.plugins.workspace = false
 config.plugins.plugin_manager = false
-config.plugins.doclens = { exact_backend = "word", auto_reload = false,
-  preload_exact_in_reading = case ~= "disabled" and case ~= "focus" and case ~= "find" }
+local warm = case ~= "warm_failure" and (case:match("^warm") ~= nil or case == "inactive")
+config.plugins.doclens = { exact_backend = "word", auto_reload = false, warm_word_runtime = warm,
+  preload_exact_in_reading = warm or case == "warm_failure" }
 local log = assert(io.open(USERDIR .. "/cold-" .. case .. ".log", "w"))
 log:setvbuf("no")
 local function wait_for(check, label, timeout)

@@ -343,6 +343,7 @@ local function acquire_office_slot(handle, on_progress)
   while true do
     if handle and handle.cancelled then
       remove_from_office_queue(handle)
+      if not office_active and #office_queue == 0 then word_worker.retire_transient() end
       return false, "cancelled"
     end
     if office_active == nil and office_queue[1] == entry then
@@ -382,6 +383,7 @@ local function release_office_slot(handle)
   else
     remove_from_office_queue(handle)
   end
+  if not office_active and #office_queue == 0 then word_worker.retire_transient() end
 end
 
 ---Expose Office serial queue telemetry for diagnostics and verification tests.
@@ -658,13 +660,23 @@ end
 
 function backend.get_word_worker_stats() return word_worker.stats() end
 function backend.word_runtime_supports(path, pref) return word_worker.supports(path, pref) end
-function backend.retire_idle_word_runtime() return word_worker.retire_idle() end
+function backend.retire_idle_workers()
+  local word_idle = not office_active and #office_queue == 0 and word_worker.retire_idle()
+  local pdf_idle = not pdf_worker.busy and #pdf_worker.queue == 0
+  if pdf_idle and pdf_worker.proc then shutdown_pdf_worker() end
+  return word_idle and pdf_idle
+end
+
+function backend.drop_word_retention()
+  word_worker.drop_retention()
+  if not office_active and #office_queue == 0 then word_worker.retire_transient() end
+end
 
 function backend.warm_word_runtime(path, pref)
   if not word_worker.supports(path, pref) then return false end
   if office_active or #office_queue > 0 then return false, "busy" end
   common.mkdirp(CACHE_ROOT)
-  return word_worker.warm(CACHE_ROOT .. PATHSEP .. next_id("word_stop"))
+  return word_worker.warm(CACHE_ROOT .. PATHSEP .. next_id("word_stop"), true)
 end
 
 local function start_worker_watchdog()
@@ -1562,6 +1574,7 @@ function backend.prepare_pdf(path, opts, callback)
     job.joined, job.finish = true, callback
     job.options.on_progress, job.options.on_preview = opts.on_progress, opts.on_preview
     job.options.focus, job.options.preview_scale = opts.focus, opts.preview_scale
+    job.options.retain_word_runtime = opts.retain_word_runtime
     if job.focus_file and opts.focus then write_json_atomic(job.focus_file, opts.focus) end
     if job.replay_preview then job.replay_preview() end
     if opts.on_progress then
@@ -1665,11 +1678,15 @@ function backend.prepare_pdf(path, opts, callback)
         local finalized, full_reported = false, false
         local preview_early = (opts.on_preview or preload) and (pref == "auto" or pref == "word")
         local focus = opts.focus or {}
+        -- Word and WinRT use a path-based handoff, not a reusable cache entry.
+        -- Only the separate home PDF/metadata pair is eligible for persistence.
         local slice = preview_early and (preload or opts.focus) and
           (doc_cache .. PATHSEP .. "preview_slice_" .. handle.id .. ".pdf") or nil
         local cancel_file = doc_cache .. PATHSEP .. handle.id .. ".cancel"
         local home_pdf, home_meta
-        if preview_early then home_pdf, home_meta = home_cache_paths(doc_cache, pref, include_markup) end
+        if preview_early and opts.persist_home_preview_cache == true then
+          home_pdf, home_meta = home_cache_paths(doc_cache, pref, include_markup)
+        end
         local home_size = not opts.force and focus.home and home_pdf and opts.on_preview
           and read_home_cache(home_pdf, home_meta, sig, pref, include_markup)
         if home_size then slice = nil end
@@ -1796,11 +1813,18 @@ function backend.prepare_pdf(path, opts, callback)
         local export_opts = {job_dir = doc_cache, timeout_ms = opts.timeout_ms, on_progress = progress}
         local ok_call, r_res, r_err = pcall(function()
           if opts.word_runtime ~= false and word_worker.supports(path, pref) then
-            -- The foreground request owns the office queue slot. A cold exact
-            -- request can now start the isolated worker and reuse it later;
-            -- speculative Reading PDF export must never start Word itself.
-            if not preload and not word_worker.stats().running then
-              word_worker.warm(CACHE_ROOT .. PATHSEP .. next_id("word_stop"))
+            -- A foreground export may use the cached assembly without retaining
+            -- Word. A Reading preload may only reuse an already-warmed worker.
+            if not preload or preload.joined then
+              local stop_file = CACHE_ROOT .. PATHSEP .. next_id("word_stop")
+              local retain = opts.retain_word_runtime and opts.retain_word_runtime() == true
+              local _, why = word_worker.warm(stop_file, retain)
+              while why == "busy" do
+                if handle.cancelled then return nil, "cancelled" end
+                coroutine.yield(.02)
+                if handle.cancelled then return nil, "cancelled" end
+                _, why = word_worker.warm(stop_file, retain and opts.retain_word_runtime() == true)
+              end
             end
             local r, e, leased = word_worker.run(export_job, export_opts, handle)
             if (r and r.ok) or handle.cancelled or leased then return r, e end

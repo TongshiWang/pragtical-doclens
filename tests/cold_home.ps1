@@ -9,6 +9,7 @@ param(
   [ValidateRange(0,50)][int]$PreviewCompareRuns=0,
   [ValidateRange(0,50)][int]$DwellRuns=0,
   [switch]$Lifecycle,
+  [switch]$ResourcePaths,
   [switch]$PrimeAssemblyCache,
   [switch]$ReportOnly
 )
@@ -119,6 +120,13 @@ try {
       Run-Gui $doc $group
     }
   }
+  if ($ResourcePaths) {
+    foreach ($group in 'HOT','VISUAL') {
+      $doc = Join-Path $project ("$group.docx")
+      Copy-Item -LiteralPath $Sample -Destination $doc
+      Run-Gui $doc $group
+    }
+  }
   if ($Lifecycle) {
     $doc = Join-Path $project 'lifecycle.docx'
     Copy-Item -LiteralPath $Sample -Destination $doc
@@ -126,7 +134,7 @@ try {
   }
   $missed = @()
   '[DocLens Cold Start] ms; P50=median; P90/P95=nearest rank'
-  foreach ($group in 'A','B','X','S','HOME','FULL','READING_BASE','READING_ON','D15','D30') {
+  foreach ($group in 'A','B','X','S','HOME','FULL','READING_BASE','READING_ON','D15','D30','HOT','VISUAL') {
     $rows = @($records | Where-Object { $_.group -eq $group })
     if (!$rows.Count) { continue }
     $totals = @($rows | ForEach-Object { $_.values[0] })
@@ -134,7 +142,10 @@ try {
     $p95 = Percentile $totals .95
     $stats = $totals | Measure-Object -Minimum -Maximum -Average
     '{0,-5} N={1,2} P50={2,7:F1} P90={3,7:F1} P95={4,7:F1} Min={5,7:F1} Max={6,7:F1} Mean={7,7:F1}' -f $group,$rows.Count,$p50,(Percentile $totals .9),$p95,$stats.Minimum,$stats.Maximum,$stats.Average
-    if (($group -eq 'A' -and $p50 -gt 2500) -or ($group -eq 'B' -and !$ColdCompareRuns -and !$PreviewCompareRuns -and ($p50 -gt 4500 -or $p95 -gt 5000))) { $missed += $group }
+    if (($group -eq 'A' -and $p50 -gt 2500) -or ($group -eq 'HOT' -and $p95 -ge 50) -or
+        ($group -eq 'B' -and !$ColdCompareRuns -and !$PreviewCompareRuns -and ($p50 -gt 4500 -or $p95 -gt 5000))) {
+      $missed += $group
+    }
     for ($i=1; $i -lt $rows[0].values.Count; $i++) {
       $values = @($rows | ForEach-Object { $_.values[$i] })
       '  T{0}->T{1}: mean={2,7:F1}, median={3,7:F1}' -f ($i-1),$i,($values | Measure-Object -Average).Average,(Percentile $values .5)

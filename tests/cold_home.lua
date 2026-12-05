@@ -3,11 +3,13 @@ assert(USERDIR == os.getenv("DOCLENS_TEST_USERDIR"), "disposable USERDIR require
 assert(USERDIR:gsub("\\", "/"):find("/doclens%-home%-test%-"), "use a doclens-home-test-* directory")
 local core, config = require "core", require "core.config"
 config.plugins.ipc, config.plugins.workspace, config.plugins.plugin_manager = false, false, false
-config.plugins.doclens = {exact_backend = "word", auto_reload = false, preload_exact_in_reading = false}
+local variant = assert(os.getenv("DOCLENS_HOME_GROUP"))
+local warm = ({A=true, D15=true, D30=true, READING_ON=true, LIFECYCLE=true, HOT=true})[variant] == true
+local durable = ({SEED=true, HOME=true, FULL=true})[variant] == true
+config.plugins.doclens = {exact_backend = "word", auto_reload = false}
 local backend, View = require "plugins.doclens.exact_backend", require "plugins.doclens.view"
 require "plugins.doclens"
-local variant = assert(os.getenv("DOCLENS_HOME_GROUP"))
-if variant == "READING_BASE" then config.plugins.doclens.warm_word_runtime = false end
+local cfg = config.plugins.doclens
 local log = assert(io.open(USERDIR .. "/home.log", "w"))
 log:setvbuf("no")
 local function wait_for(predicate, label, seconds)
@@ -18,7 +20,24 @@ local function wait_for(predicate, label, seconds)
   until system.get_time() > end_time
   error("timed out: " .. label)
 end
+local probe = os.getenv("DOCLENS_RESOURCE_PROBE") == "1"
+local function resource(stage)
+  if not probe then return end
+  local word, pdf = backend.get_word_worker_stats(), backend.get_worker_stats()
+  log:write(("RESOURCE %s %.6f %d %d %d\n"):format(stage, system.get_time(),
+    word.pid or 0, word.owned_pid or 0, pdf.pid or 0))
+end
+local function hold(seconds)
+  local deadline = system.get_time() + seconds
+  wait_for(function() return system.get_time() >= deadline end, "resource observation")
+end
 local function run()
+  assert(cfg.warm_word_runtime == false and cfg.preload_exact_in_reading == false
+    and cfg.persist_home_preview_cache == false and cfg.exact_text_layer == true, "unexpected stock defaults")
+  cfg.warm_word_runtime = warm
+  cfg.preload_exact_in_reading = variant == "HOT"
+  cfg.persist_home_preview_cache = durable
+  cfg.exact_text_layer = variant ~= "VISUAL"
   assert(type(backend.get_word_worker_stats) == "function", "private Word runtime telemetry missing")
   local path = assert(os.getenv("DOCLENS_HOME_DOCX"))
   local node = core.root_view:get_active_node_default()
@@ -157,13 +176,16 @@ local function run()
     if read_in_frame then first_reading = first_reading or now end
     draw_in_frame, read_in_frame = false, false
   end
+  if probe then hold(.5); resource("empty") end
   local reading_start = system.get_time()
   local reading_dwell = ({D15=1.5, D30=3})[variant]
-  if variant == "A" or reading_dwell or variant == "READING_BASE" or variant == "READING_ON" then
+  if variant == "A" or reading_dwell or variant == "READING_BASE" or variant == "READING_ON"
+      or variant == "B" or variant == "VISUAL" or variant == "HOT" then
     v = View(path, {mode = "reading"})
     node:add_view(v)
     wait_for(function() return first_reading end, "painted Reading")
-    if not reading_dwell and variant ~= "A" then
+    resource("reading_first_frame")
+    if variant == "READING_BASE" or variant == "READING_ON" then
       log:write(("SAMPLE %s %.1f\n"):format(variant, (first_reading-reading_start)*1000))
       v:dispose()
       return
@@ -173,12 +195,24 @@ local function run()
       local word = backend.get_word_worker_stats()
       log:write(("DWELL %s %dms private_running=%s ready=%s\n"):format(variant,
         math.floor((system.get_time()-first_reading)*1000), tostring(word.running), tostring(word.ready)))
-    else
+    elseif variant == "HOT" then
+      wait_for(function() return v._exact_preload_attempt and not v._exact_preload_handle
+        and not v._exact_preload_render_handle and backend.get_worker_stats().running end, "hot preload")
+    elseif warm then
       wait_for(function() return backend.get_word_worker_stats().ready end, "warm private Word", 20)
       assert(backend.get_word_worker_stats().owned_pid > 0)
+    else
+      local until_time = system.get_time() + 2
+      wait_for(function()
+        assert(not backend.get_word_worker_stats().running and not backend.get_worker_stats().running
+          and not backend.get_office_queue_stats().active and not v._exact_preload_attempt, "Reading started a helper")
+        return system.get_time() >= until_time
+      end, "lightweight Reading dwell")
     end
-    assert(not backend.get_office_queue_stats().active, "runtime-only warmup opened a document")
+    assert(not backend.get_office_queue_stats().active, "Reading left Office export in flight")
+    if probe then hold(.25); resource("reading_ready") end
     log:write(("READING %.1f\n"):format((first_reading-reading_start)*1000))
+    resource("exact_request")
     t0 = system.get_time()
     v:set_mode("exact")
   else
@@ -188,10 +222,17 @@ local function run()
     node:add_view(v)
   end
   wait_for(function() assert(not v.error_message, v.error_message); return t6 end, "presented page 1")
+  resource("exact_first_frame")
+  local home_pdf = backend.cache_dir_for(path) .. PATHSEP .. "preview_home_word.pdf"
+  local home_meta = backend.cache_dir_for(path) .. PATHSEP .. "preview_home_word_meta.json"
+  if not durable then
+    assert(not system.get_file_info(home_pdf) and not system.get_file_info(home_meta), "wrote opt-in home cache")
+  end
   if variant ~= "SEED" then
     wait_for(function() assert(not v.error_message, v.error_message); return not v.active_export_handle end, "full export")
+    resource("full_done")
   end
-  local expected = ({A="slice", B="slice", X="slice", S="slice", D15="slice", D30="slice", SEED="slice", HOME="home_cache", FULL="full_cache"})[variant]
+  local expected = ({A="slice", B="slice", X="slice", S="slice", D15="slice", D30="slice", SEED="slice", HOME="home_cache", FULL="full_cache", VISUAL="slice", HOT="full_cache"})[variant]
   assert(actual == expected, "expected " .. expected .. ", drew " .. tostring(actual))
   local total = (t6-t0)*1000
   if variant == "A" or variant == "B" or variant == "X" or variant == "S" or reading_dwell then
@@ -215,8 +256,8 @@ local function run()
       cover_com = tonumber(marks.cover_com_ms),
     }
     if variant == "B" then
-      local word = backend.get_word_worker_stats()
-      assert(word.ready and word.owned_pid == owned_word, "cold export did not retain the same private Word PID")
+      assert(type(owned_word) == "number" and owned_word > 0, "cold Exact did not use private Word")
+      wait_for(function() return not backend.get_word_worker_stats().running end, "transient Word exit", 2)
     end
     if preview_profile then
       local pdf = preview_profile.worker or {}
@@ -244,8 +285,6 @@ local function run()
   else
     log:write(("SAMPLE %s %.1f\n"):format(variant,total))
   end
-  local home_pdf = backend.cache_dir_for(path) .. PATHSEP .. "preview_home_word.pdf"
-  local home_meta = backend.cache_dir_for(path) .. PATHSEP .. "preview_home_word_meta.json"
   if variant == "SEED" then
     assert(v.active_export_handle, "full PDF completed before the cancellation test")
     assert(system.get_file_info(home_pdf) and system.get_file_info(home_meta), "home preview not durable when drawn")
@@ -257,7 +296,36 @@ local function run()
       wait_for(function() return not system.get_file_info(home_pdf) and not system.get_file_info(home_meta) end,
         "redundant home cache removed after v3", 8)
     end
-    v:dispose()
+    if probe then hold(1); resource("full_plus_1s") end
+    if variant == "VISUAL" then
+      assert(not v:ensure_exact_text(), "visual-only view created a text layer")
+      local message, real_log = nil, core.log
+      core.log = function(s, ...) message = s; return real_log(s, ...) end
+      core.on_event("keypressed", "left ctrl", false)
+      core.on_event("keypressed", "f", false)
+      core.on_event("keyreleased", "left ctrl")
+      core.log = real_log
+      assert(message and message:find("disabled in DocLens settings", 1, true), "missing Ctrl+F feedback")
+      local x, y, w, h = v:get_content_bounds()
+      assert(v:on_mouse_pressed("left", x+w*.25, y+h*.25, 1) and v._pan_button == "left", "no visual panning")
+      v:on_mouse_released("left", x+w*.25, y+h*.25)
+      assert(not v.exact_text and not package.loaded["plugins.doclens.pdf_text"], "visual-only view loaded an extractor")
+      for _, name in ipairs(system.list_dir(backend.cache_dir_for(path)) or {}) do
+        assert(not name:match("^pdf%-text%-"), "visual-only view wrote text cache")
+      end
+    end
+    assert(core.root_view:close_view(v))
+    local close = system.get_time()
+    resource("closed")
+    if variant == "B" or variant == "HOT" or variant == "VISUAL" then
+      wait_for(function() return not backend.get_worker_stats().running and not backend.get_word_worker_stats().running end,
+        "last-tab PDF and Word exit", 5)
+      log:write(("LIFECYCLE %s worker exit after close %.2fs\n"):format(variant, system.get_time()-close))
+    end
+    if probe then
+      wait_for(function() return system.get_time() - close >= 5.1 end, "5s post-close sample")
+      resource("after_close")
+    end
   end
 end
 core.add_thread(function()
