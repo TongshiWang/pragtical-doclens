@@ -7,7 +7,7 @@ Context.__index = Context
 
 local WINDOWS = PLATFORM == "Windows"
 local MAX_PAGE_BYTES = 16 * 1024 * 1024
-local CACHE_VERSION = "DOCLENS-PDF-TEXT-2\n"
+local CACHE_VERSION = "DOCLENS-PDF-TEXT-3\n"
 local TIMEOUT = 20
 
 local function pause(seconds)
@@ -93,6 +93,7 @@ local api_specs = {
   { "int", "FPDFText_CountChars", "void *" },
   { "unsigned int", "FPDFText_GetUnicode", "void *, int" },
   { "int", "FPDFText_GetCharBox", "void *, int, double *, double *, double *, double *" },
+  { "int", "FPDFText_GetLooseCharBox", "void *, int, doclens_pdf_rectf *", true },
 }
 local ffi_ready, ffi
 local loaded_libs = {}
@@ -102,7 +103,7 @@ local function ensure_ffi()
   ffi_ready = true
   local ok, lib = pcall(require, "ffi")
   if not ok then return false end
-  local decls = {}
+  local decls = {"typedef struct { float left, top, right, bottom; } doclens_pdf_rectf;"}
   for _, spec in ipairs(api_specs) do
     decls[#decls + 1] = ("%s %s(%s);"):format(spec[1], spec[2], spec[3])
   end
@@ -135,8 +136,11 @@ local function load_library(path)
     if handle == nil then return nil end
     for _, spec in ipairs(api_specs) do
       local ptr = ffi.C.GetProcAddress(handle, spec[2])
-      if ptr == nil then ffi.C.FreeLibrary(handle); return nil end
-      api[spec[2]] = ffi.cast(("%s (__stdcall *)(%s)"):format(spec[1], spec[3]), ptr)
+      if ptr ~= nil then
+        api[spec[2]] = ffi.cast(("%s (__stdcall *)(%s)"):format(spec[1], spec[3]), ptr)
+      elseif not spec[4] then
+        ffi.C.FreeLibrary(handle); return nil
+      end
     end
     api.library = handle
   else
@@ -144,8 +148,8 @@ local function load_library(path)
     if not ok then return nil end
     for _, spec in ipairs(api_specs) do
       local present, func = pcall(function() return library[spec[2]] end)
-      if not present then return nil end
-      api[spec[2]] = func
+      if present then api[spec[2]] = func
+      elseif not spec[4] then return nil end
     end
     api.library = library
   end
@@ -307,6 +311,13 @@ local function extract_pdfium(ctx, index)
   -- A large synthetic viewport preserves subpixel geometry. rotate=0 is extra
   -- rotation: PDFium still applies the page's own Rotate and crop transformation.
   local dim = 1000000
+  local dir = 0
+  if api.FPDF_PageToDevice(page, 0, 0, dim, dim, 0, 0, 0, a, c) ~= 0
+    and api.FPDF_PageToDevice(page, 0, 0, dim, dim, 0, 72, 0, x, y) ~= 0 then
+    local dx, dy = x[0] - a[0], y[0] - c[0]
+    dir = math.abs(dy) > math.abs(dx) and (dy > 0 and 1 or 3) or (dx >= 0 and 0 or 2)
+  end
+  local loose = api.FPDFText_GetLooseCharBox and ffi.new("doclens_pdf_rectf[1]")
   for i = 0, count - 1 do
     local cp = tonumber(api.FPDFText_GetUnicode(text, i))
     local content = utf8(cp)
@@ -317,6 +328,19 @@ local function extract_pdfium(ctx, index)
         and api.FPDF_PageToDevice(page, 0, 0, dim, dim, 0, r[0], t[0], x, y) ~= 0 then
         unit = box(content, math.min(a[0], x[0]) / dim, math.min(c[0], y[0]) / dim,
           math.max(a[0], x[0]) / dim, math.max(c[0], y[0]) / dim)
+        if unit.x0 then
+          unit.dir = dir
+          -- Tight ink boxes are appropriate for painting, not caret placement:
+          -- a click inside a punctuation character's side bearing still selects it.
+          if loose and api.FPDFText_GetLooseCharBox(text, i, loose) ~= 0
+            and api.FPDF_PageToDevice(page, 0, 0, dim, dim, 0, loose[0].left, loose[0].bottom, a, c) ~= 0
+            and api.FPDF_PageToDevice(page, 0, 0, dim, dim, 0, loose[0].right, loose[0].top, x, y) ~= 0 then
+            local lo, hi = a[0], x[0]
+            if dir % 2 == 1 then lo, hi = c[0], y[0] end
+            lo, hi = math.max(0, math.min(lo, hi) / dim), math.min(1, math.max(lo, hi) / dim)
+            if lo < hi then unit.hit_lo, unit.hit_hi = lo, hi end
+          end
+        end
       end
       units[#units + 1] = unit
     end
@@ -440,7 +464,8 @@ local function extract_cli(ctx, index)
   if not (width and height and width > 0 and height > 0) then return nil, "invalid pdftotext page geometry" end
   -- Poppler applies /Rotate to glyph coordinates but reports the unrotated
   -- crop dimensions in the XHTML page header. Read the companion metadata once.
-  local rotation = cli_rotations(ctx)[index]
+  local rotation = cli_rotations(ctx)[index] or 0
+  local dir = ({[0]=0, [90]=1, [180]=2, [270]=3})[rotation] or 0
   if ctx.closed then return nil, "closed" end
   if rotation == 90 or rotation == 270 then width, height = height, width end
   local units, count = {}, 0
@@ -452,8 +477,10 @@ local function extract_cli(ctx, index)
         local x0, y0, x1, y1 = attribute(word, "xMin"), attribute(word, "yMin"),
           attribute(word, "xMax"), attribute(word, "yMax")
         text = unescape(text)
-        units[#units + 1] = box(text, x0 and x0 / width, y0 and y0 / height,
+        local unit = box(text, x0 and x0 / width, y0 and y0 / height,
           x1 and x1 / width, y1 and y1 / height)
+        if unit.x0 then unit.dir = dir end
+        units[#units + 1] = unit
         had_word = true
         count = count + 1
         if count % 512 == 0 then
@@ -496,9 +523,12 @@ local function load_cache(ctx, path)
     if coords == "" then
       units[#units + 1] = { text = text }
     else
-      local x0, y0, x1, y1 = coords:match("^(%S+) (%S+) (%S+) (%S+)$")
+      local x0, y0, x1, y1, dir, lo, hi = coords:match("^(%S+) (%S+) (%S+) (%S+) ([0-3]) (%S+) (%S+)$")
       local unit = box(text, tonumber(x0), tonumber(y0), tonumber(x1), tonumber(y1))
       if not unit.x0 then return nil end
+      unit.dir = tonumber(dir)
+      lo, hi = tonumber(lo), tonumber(hi)
+      if lo and hi and lo >= 0 and hi <= 1 and lo < hi then unit.hit_lo, unit.hit_hi = lo, hi end
       units[#units + 1] = unit
     end
     pos = b + length + 1
@@ -520,7 +550,8 @@ local function store_cache(ctx, path, page)
   local ok = file:write(cache_header(ctx))
   for _, unit in ipairs(page.units) do
     if not ok then break end
-    local coords = unit.x0 and ("%.9f %.9f %.9f %.9f"):format(unit.x0, unit.y0, unit.x1, unit.y1) or ""
+    local coords = unit.x0 and ("%.9f %.9f %.9f %.9f %d %.9f %.9f"):format(
+      unit.x0, unit.y0, unit.x1, unit.y1, unit.dir or 0, unit.hit_lo or 0, unit.hit_hi or 0) or ""
     ok = file:write(tostring(#unit.text), ":", coords, "\n", unit.text)
   end
   local closed = file:close()

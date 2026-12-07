@@ -154,20 +154,22 @@ local function run_real_view(real)
       end
     else highlight = boxes end
   end
-  local run
-  for _, r in ipairs(layer.runs) do
-    if r.a <= target.a and r.b > target.a then run = r; break end
-  end
-  assert(run and layer.text:sub(target.a, target.a+2) == "系")
+  assert(layer.text:sub(target.a, target.a+2) == "系")
   local px, py, pw, ph = v:exact_page_rect(page)
-  local offsets, char_index = assert(run.offsets)
-  for i, off in ipairs(offsets) do
-    if run.a + off - 1 == target.a then char_index = i; break end
+  -- Exercise drag/copy against the painted single-character selection rather
+  -- than reimplementing the legacy equal-character-width approximation here.
+  -- The alignment oracle separately checks painting against independent ink.
+  local draw, glyph = renderer.draw_rect, nil
+  t.first, t.last = {page=page.index, byte=target.a}, {page=page.index, byte=target.a+3}
+  renderer.draw_rect = function(x, y, w, h, color)
+    if color[1] == 54 then assert(not glyph); glyph = {x, y, w, h} end
   end
-  assert(char_index and char_index < #offsets)
-  local dx = (run.x1-run.x0) / (#offsets-1)
-  local gx = run.x0 + dx * (char_index-1)
-  local y, x1, x2 = py + ph * (run.y0+run.y1)/2, px + pw * (gx + .10*dx), px + pw * (gx + .90*dx)
+  local ok, err = pcall(t.draw_page, t, page.index, px, py, pw, ph)
+  renderer.draw_rect = draw
+  t.first, t.last = nil, nil
+  assert(ok, err)
+  assert(glyph, "single glyph selection did not draw")
+  local y, x1, x2 = glyph[2]+.5*glyph[4], glyph[1]+.10*glyph[3], glyph[1]+.90*glyph[3]
   assert(v:on_mouse_pressed("left", x1, y, 1))
   v:on_mouse_moved(x2, y, x2-x1, 0)
   v:on_mouse_released("left", x2, y)
@@ -217,6 +219,7 @@ local function run()
     local content, alpha, newline = check_units(page)
     assert(content:find("Alpha & Beta", 1, true) and content:find("Second line", 1, true), content)
     assert(newline and alpha, "expected both newline and positioned units")
+    assert(alpha.dir == i-1, "positioned units must carry the displayed reading direction")
     local x, y = (alpha.x0 + alpha.x1) / 2, (alpha.y0 + alpha.y1) / 2
     print(("%s rotate=%d Alpha box center: %.3f %.3f"):format(mode, (i - 1) * 90, x, y))
     assert(math.abs(x - expectation[1]) < .075 and math.abs(y - expectation[2]) < .075,
@@ -227,6 +230,8 @@ local function run()
   assert(os.remove(fixture), "extractor must release input file before close returns")
   ctx = open(fixture, "v1", nil, root)
   assert(get(ctx, 1), "same signature should lazily read the persisted page")
+  local _, cached_alpha = check_units(assert(get(ctx, 4)))
+  assert(cached_alpha and cached_alpha.dir == 3, "reading direction must survive disk cache")
   assert(get(ctx, 5) == nil, "uncached page should not be synthesized")
   ctx:close()
   ctx = open(fixture, "v2", nil, root)

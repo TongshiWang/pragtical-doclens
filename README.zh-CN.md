@@ -88,6 +88,7 @@
 - OOXML 解包使用 `unzip`，也可用 libarchive 的 `bsdtar`；GNU `tar` 无法解 ZIP。需要「外部打开」或「显示所在文件夹」时安装 `xdg-utils`。
 - 准确格式使用 LibreOffice 导出，光栅化可选 Poppler（`pdfinfo` + `pdftoppm`）或独立 MuPDF（`mutool pages` + `mutool draw`）。两路按需出图及高清重绘均处理 CropBox 和旋转页；仅有 MuPDF 光栅化时不会获得透明文字层。
 - 运行 `bash tests/linux_wsl.sh /path/to/pragtical /path/to/作品说明书.docx` 可复跑隔离测试（需要两套渲染工具与相容的 UNO）。严格的 19 页样本断言需要匹配的 CJK 字体，可设 `DOCLENS_WSL_FONTS` 指向已有 Windows 字体目录，仅用于测试。也可用 `DOCLENS_WSL_UNO_DEB` 指向匹配版本的 Ubuntu `python3-uno` 包，只解包到临时目录，不安装到系统。设 `DOCLENS_WSL_GUI=1` 追加真实 X11/WSLg 窗口测试；不设则仅为无头 CLI/MockGPU。脚本不打开正式 USERDIR，样本复制到 `/tmp`，日志写入 `/tmp/doclens-wsl-acceptance.log`。
+- 核对 100%、200%、300% 缩放下的 PDF 几何、文字墨迹与搜索/拖选高亮，可运行[零浏览器对齐回归测试](tests/pdf_alignment.md)。
 
 ---
 

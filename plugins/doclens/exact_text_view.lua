@@ -5,14 +5,43 @@ local ime = require "core.ime"
 local Text = {}
 Text.__index = Text
 local function clamp(n, lo, hi) return math.max(lo, math.min(hi, n)) end
-local function utf8_offsets(s)
-  local offsets = {}
+local function wide(cp)
+  -- Poppler provides a whole-word box, not font advances. Approximate common
+  -- East Asian wide/fullwidth characters without treating UTF-8 bytes as width.
+  return (cp >= 0x1100 and cp <= 0x115f) or (cp >= 0x2e80 and cp <= 0xa4cf and cp ~= 0x303f)
+    or (cp >= 0xac00 and cp <= 0xd7a3) or (cp >= 0xf900 and cp <= 0xfaff)
+    or (cp >= 0xfe10 and cp <= 0xfe19) or (cp >= 0xfe30 and cp <= 0xfe6f)
+    or (cp >= 0xff01 and cp <= 0xff60) or (cp >= 0xffe0 and cp <= 0xffe6)
+    or (cp >= 0x20000 and cp <= 0x3fffd)
+end
+local function utf8_cuts(s)
+  local offsets, weights, total, cp = {}, {}, 0
   for i = 1, #s do
     local byte = s:byte(i)
-    if byte < 128 or byte > 191 then offsets[#offsets+1] = i end
+    if byte < 128 or byte > 191 then
+      if cp then total = total + (wide(cp) and 2 or 1) end
+      offsets[#offsets+1], weights[#weights+1] = i, total
+      cp = byte < 128 and byte or byte % (byte < 224 and 32 or byte < 240 and 16 or 8)
+    elseif cp then
+      cp = cp * 64 + byte % 64
+    end
   end
-  offsets[#offsets+1] = #s+1
-  return offsets
+  if cp then total = total + (wide(cp) and 2 or 1) end
+  offsets[#offsets+1], weights[#weights+1] = #s+1, total
+  return offsets, weights
+end
+local function lower_bound(list, value)
+  local lo, hi = 1, #list
+  while lo < hi do
+    local mid = math.floor((lo + hi) / 2)
+    if list[mid] < value then lo = mid+1 else hi = mid end
+  end
+  return lo
+end
+local function at_ratio(run, ratio)
+  if run.reverse then ratio = 1-ratio end
+  if run.vertical then return (run.x0+run.x1)/2, run.y0 + (run.y1-run.y0)*ratio end
+  return run.x0 + (run.x1-run.x0)*ratio, (run.y0+run.y1)/2
 end
 local function searchable(s)
   local folded = string.ulower and string.ulower(s)
@@ -28,8 +57,11 @@ function Text:store_page(index, page)
   for _, u in ipairs((page or {}).units or {}) do
     parts[#parts+1] = u.text
     if u.x0 and u.x1 and u.y0 and u.y1 and u.x1 > u.x0 and u.y1 > u.y0 and #u.text > 0 then
-      runs[#runs+1] = {a=byte, b=byte+#u.text, x0=u.x0, x1=u.x1, y0=u.y0, y1=u.y1,
-        offsets = #u.text > 1 and utf8_offsets(u.text) or nil}
+      local dir = u.dir or 0
+      local run = {a=byte, b=byte+#u.text, x0=u.x0, x1=u.x1, y0=u.y0, y1=u.y1,
+        vertical=dir % 2 == 1, reverse=dir >= 2, hit_lo=u.hit_lo, hit_hi=u.hit_hi}
+      if #u.text > 1 then run.offsets, run.weights = utf8_cuts(u.text) end
+      runs[#runs+1] = run
     end
     byte = byte + #u.text
   end
@@ -145,23 +177,39 @@ function Text:hit(x, y, strict)
   if not layer then self:visible({index}); return end
   local px,py,pw,ph = v:exact_page_rect(best_page)
   local nx,ny = (x-px)/pw, (y-py)/ph
-  local best, dx, dy
+  local best, best_inline, best_cross
   for _, run in ipairs(layer.runs) do
     local ox = math.max(run.x0-nx, nx-run.x1, 0)
     local oy = math.max(run.y0-ny, ny-run.y1, 0)
-    if not strict or (ox == 0 and oy == 0) then
-      if not best or oy < dy or (oy == dy and ox < dx) then best, dx, dy = run, ox, oy end
-      if ox == 0 and oy == 0 then break end
+    if ox == 0 and oy == 0 then best = run; break end
+    local inline, cross = ox, oy
+    if run.vertical then inline, cross = oy, ox end
+    if run.hit_lo then
+      local pos = run.vertical and ny or nx
+      inline = math.min(inline, math.max(run.hit_lo-pos, pos-run.hit_hi, 0))
+    end
+    if (not strict or (inline == 0 and cross == 0))
+      and (not best or cross < best_cross or (cross == best_cross and inline < best_inline)) then
+      best, best_inline, best_cross = run, inline, cross
     end
   end
   if not best then
     if not strict and self.selecting then return {page=index, byte=ny < .5 and 1 or #layer.text+1} end
     return
   end
-  local ratio = clamp((nx-best.x0)/(best.x1-best.x0), 0, 1)
-  local o = best.offsets
-  local pos = o and (best.a + o[1+math.floor(ratio*(#o-1)+.5)] - 1)
-    or (ratio < .5 and best.a or best.b)
+  local p, lo, hi = nx, best.x0, best.x1
+  if best.vertical then p, lo, hi = ny, best.y0, best.y1 end
+  lo, hi = best.hit_lo or lo, best.hit_hi or hi
+  local ratio = clamp((p-lo)/(hi-lo), 0, 1)
+  if best.reverse then ratio = 1-ratio end
+  local pos = ratio < .5 and best.a or best.b
+  if best.offsets then
+    local weights = best.weights
+    local weight = ratio * weights[#weights]
+    local i = lower_bound(weights, weight)
+    if i > 1 and weight-weights[i-1] < weights[i]-weight then i = i-1 end
+    pos = best.a + best.offsets[i] - 1
+  end
   return {page=index, byte=pos}
 end
 function Text:press(x, y)
@@ -305,13 +353,8 @@ end
 local function cut_ratio(run, byte)
   local o = run.offsets
   if not o then return byte <= run.a and 0 or 1 end
-  local target = byte - run.a + 1
-  local lo, hi = 1, #o
-  while lo < hi do
-    local mid = math.floor((lo + hi) / 2)
-    if o[mid] < target then lo = mid+1 else hi = mid end
-  end
-  return (lo-1) / math.max(1, #o-1)
+  local i = lower_bound(o, byte-run.a+1)
+  return run.weights[i] / run.weights[#o]
 end
 function Text:index_page(index)
   local f,l = self.find, self:layer(index)
@@ -328,8 +371,8 @@ function Text:index_page(index)
       -- Poppler may return a single box for most of a CJK line. At high
       -- zoom the center of that box can leave the matched glyphs offscreen.
       local center = (cut_ratio(run, a) + cut_ratio(run, b+1)) / 2
-      matches[#matches+1] = {page=index, a=a, b=b+1,
-        x=run.x0 + (run.x1-run.x0)*center, y=(run.y0+run.y1)/2}
+      local x, y = at_ratio(run, center)
+      matches[#matches+1] = {page=index, a=a, b=b+1, x=x, y=y}
     end
   end
   f.by_page[index] = matches
@@ -367,9 +410,14 @@ function Text:draw_page(index, x, y, w, h)
   local sa = select_page and (index == a.page and a.byte or 1)
   local sb = select_page and (index == b.page and b.byte or #l.text+1)
   local function rect(run, start, stop, color, outline)
-    local left = run.x0 + (run.x1-run.x0)*cut_ratio(run, start)
-    local right = run.x0 + (run.x1-run.x0)*cut_ratio(run, stop)
-    local rx, ry, rw, rh = x+left*w, y+run.y0*h, math.max(1,(right-left)*w), (run.y1-run.y0)*h
+    local ax, ay = at_ratio(run, cut_ratio(run, start))
+    local bx, by = at_ratio(run, cut_ratio(run, stop))
+    local rx, ry, rw, rh
+    if run.vertical then
+      rx, ry, rw, rh = x+run.x0*w, y+math.min(ay,by)*h, (run.x1-run.x0)*w, math.max(1,math.abs(by-ay)*h)
+    else
+      rx, ry, rw, rh = x+math.min(ax,bx)*w, y+run.y0*h, math.max(1,math.abs(bx-ax)*w), (run.y1-run.y0)*h
+    end
     renderer.draw_rect(rx,ry,rw,rh,color)
     if outline then
       renderer.draw_rect(rx,ry,rw,1,outline)

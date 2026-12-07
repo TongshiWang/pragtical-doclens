@@ -99,6 +99,7 @@ Old Linux layout caches are renewed once for the geometry/UNO upgrade; the Windo
 - Install `unzip` (or libarchive's `bsdtar`) for OOXML. GNU `tar` does not extract ZIP files. Use `xdg-utils` if you want the external-open and show-in-folder commands.
 - Exact Layout uses LibreOffice for Office files and either Poppler (`pdfinfo` + `pdftoppm`) or standalone MuPDF (`mutool pages` + `mutool draw`). Both raster paths account for CropBox and rotation on demand, including at high zoom. MuPDF rasterization alone does not provide positioned PDF text to DocLens.
 - Run `bash tests/linux_wsl.sh /path/to/pragtical /path/to/works-manual.docx` for the isolated suite (requires both raster toolsets and matching UNO). The strict 19-page fixture assertions require matching CJK fonts; `DOCLENS_WSL_FONTS` can point to an existing Windows font directory for the test only. `DOCLENS_WSL_UNO_DEB` optionally points to a matching Ubuntu `python3-uno` package to extract privately, without installing it. Set `DOCLENS_WSL_GUI=1` to also test a real X11/WSLg window; otherwise results are CLI/MockGPU only. The runner never opens the installed USERDIR, copies the sample under `/tmp`, and writes `/tmp/doclens-wsl-acceptance.log`.
+- For a browser-free PDF regression check at 100%, 200%, and 300% zoom, see the [visual/text alignment oracle](tests/pdf_alignment.md).
 
 ---
 
