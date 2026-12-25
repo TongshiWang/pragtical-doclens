@@ -540,7 +540,7 @@ function DocLensView:get_name()
   if self.is_pdf then
     return name
   end
-  local tag = (self.mode == "exact") and tr("Exact") or tr("Reading")
+  local tag = (self.mode == "exact") and tr("Layout Preview") or tr("Preview")
   return string.format("%s [%s]", name, tag)
 end
 
@@ -2972,10 +2972,10 @@ function DocLensView:build_toolbar_buttons()
     end
   end
   if not self.is_pdf then
-    add_btn("reading", tr("Reading Mode"), self.mode == "reading", false, function()
+    add_btn("reading", tr("Preview"), self.mode == "reading", false, function()
       self:set_mode("reading")
     end)
-    add_btn("exact", tr("Exact Layout"), self.mode == "exact", false, function()
+    add_btn("exact", tr("Layout Preview"), self.mode == "exact", false, function()
       self:set_mode("exact")
     end)
     if not self.is_presentation then
@@ -2984,7 +2984,7 @@ function DocLensView:build_toolbar_buttons()
       end)
     end
   else
-    add_btn("pdf_badge", tr("PDF Layout"), true, true, nil)
+    add_btn("pdf_badge", tr("Preview"), true, true, nil)
   end
 
   if self.mode == "exact" then
@@ -3110,7 +3110,7 @@ function DocLensView:draw_progress_card()
   end
 
   if not self.is_pdf then
-    local tip = tr("Tip: Switch to Reading Mode anytime for instant text viewing.")
+    local tip = tr("Tip: Switch to Preview anytime for instant text viewing.")
     common.draw_text(style.font, style.dim, tip, "left", cx + pad, bar_y + common.round(26 * SCALE), inner_w, style.font:get_height())
   end
 end
@@ -3132,7 +3132,7 @@ function DocLensView:draw_error_card(title, detail)
     { id = "err_reveal", label = tr("Show in Folder"), action = function() DocLensView.reveal_in_folder(self.path) end },
   }
   if not self.is_pdf and self.mode == "exact" then
-    specs[#specs + 1] = { id = "err_reading", label = tr("Reading Mode"), action = function() self:set_mode("reading") end }
+    specs[#specs + 1] = { id = "err_reading", label = tr("Preview"), action = function() self:set_mode("reading") end }
   end
   specs[#specs + 1] = { id = "err_retry", label = tr("Retry"), action = function() self:reload(true) end }
 

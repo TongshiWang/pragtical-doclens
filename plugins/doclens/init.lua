@@ -371,9 +371,9 @@ if core.menu_view and core.menu_view.register then
       id = "doclens",
       text = "DocLens",
       items = {
-        { id = "dl-toggle", text = "Toggle Reading / Exact Mode", command = "doclens:toggle-mode" },
-        { id = "dl-reading", text = "Switch to Reading Mode", command = "doclens:reading-mode" },
-        { id = "dl-exact", text = "Switch to Exact Layout Mode", command = "doclens:exact-mode" },
+        { id = "dl-toggle", text = "Toggle Preview / Layout Preview", command = "doclens:toggle-mode" },
+        { id = "dl-reading", text = "Switch to Preview", command = "doclens:reading-mode" },
+        { id = "dl-exact", text = "Switch to Layout Preview", command = "doclens:exact-mode" },
         { id = "dl-revisions", text = "Toggle Revisions & Comments", command = "doclens:toggle-revisions" },
         MenuView.DIVIDER,
         { id = "dl-zoom-fit", text = "Fit Width", command = "doclens:zoom-fit" },
@@ -403,8 +403,8 @@ if config.plugins.treeview ~= false then
       end
     end
     tv_menu:register(function() return tv_word_item() ~= nil end, {
-      { text = "Open in Reading Mode", command = "doclens:treeview-reading" },
-      { text = "Open in Exact Layout Mode", command = "doclens:treeview-exact" },
+      { text = "Open in Preview", command = "doclens:treeview-reading" },
+      { text = "Open in Layout Preview", command = "doclens:treeview-exact" },
     })
     command.add(function()
       local item = tv_word_item()
@@ -430,7 +430,7 @@ if core.status_view and core.status_view.add_item then
     get_item = function()
       local v = core.active_view
       if not (v and is_doclens_class(v)) then return {} end
-      local mode_label = v.is_pdf and "PDF" or (v.mode == "exact" and "Exact Layout" or "Reading Mode")
+      local mode_label = v.is_pdf and "Preview" or (v.mode == "exact" and "Layout Preview" or "Preview")
       if v.mode == "exact" and v.exact_ready and #v.exact_pages > 0 then
         local count_fmt = v.is_presentation and "Slide %d/%d" or "Page %d/%d"
         if v.is_presentation then
@@ -485,13 +485,13 @@ config.plugins.doclens.config_spec = {
   },
   {
     label = "Default View Mode",
-    description = "Choose which mode launches by default when opening a document or presentation.",
+    description = "Choose Preview (reflowed text) or Layout Preview (original page layout) by default when opening a document.",
     path = "default_mode",
     type = "selection",
     default = "reading",
     values = {
-      { "Reading Mode", "reading" },
-      { "Exact Layout Mode", "exact" },
+      { "Preview", "reading" },
+      { "Layout Preview", "exact" },
       { "Remember Last Used Mode", "last" },
     },
   },
@@ -503,8 +503,8 @@ config.plugins.doclens.config_spec = {
     default = "default",
     values = {
       { "Follow Default View Mode", "default" },
-      { "Reading Mode", "reading" },
-      { "Exact Layout Mode", "exact" },
+      { "Preview", "reading" },
+      { "Layout Preview", "exact" },
       { "Remember Last Used Mode", "last" },
     },
   },
@@ -529,7 +529,7 @@ config.plugins.doclens.config_spec = {
     },
   },
   {
-    label = "Preload Exact Layout in Reading Mode / 阅读模式后台预导出",
+    label = "Preload Layout Preview / 后台预载版式预览",
     description = "Opt in: idle PDF export and first-page rendering; ~350–450 MiB peak private memory (working set can be higher); cached sample switch <50 ms. / 按需启用：峰值额外私有内存约 350–450 MiB（工作集可能更高）；样本热命中切换 <50 ms。",
     path = "preload_exact_in_reading",
     type = "toggle",
