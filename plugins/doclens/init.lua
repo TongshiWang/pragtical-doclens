@@ -10,9 +10,55 @@ local style = require "core.style"
 local StatusView = require "core.statusview"
 local MenuView = require "core.menuview"
 
-local DocLensView = require "plugins.doclens.view"
-local exact_backend = require "plugins.doclens.exact_backend"
-local host_compat = require "plugins.doclens.host_compat"
+-- Lazy heavy modules: loaded only when a DocLens document/view/action is actually used.
+local _DocLensView, _exact_backend, _host_compat = nil, nil, nil
+local function doclens_view()
+  if not _DocLensView then _DocLensView = require "plugins.doclens.view" end
+  return _DocLensView
+end
+local function exact_backend_mod()
+  if not _exact_backend then
+    _exact_backend = require "plugins.doclens.exact_backend"
+    -- Defer stale cache pruning until the backend is first used.
+    local eb = _exact_backend
+    if not eb.__doclens_startup_prune_scheduled then
+      eb.__doclens_startup_prune_scheduled = true
+      core.add_thread(function()
+        coroutine.yield(3.0)
+        pcall(eb.prune_disk_cache)
+      end)
+    end
+  end
+  return _exact_backend
+end
+local function host_compat_mod()
+  if not _host_compat then _host_compat = require "plugins.doclens.host_compat" end
+  return _host_compat
+end
+-- Fast pure-Lua file-kind check matching DocLensView.get_kind/is_supported without
+-- requiring view.lua (which pulls parsers and backend code).
+local DOCLENS_KIND_BY_EXT = {
+  docx = "word_ooxml", docm = "word_ooxml", dotx = "word_ooxml", dotm = "word_ooxml",
+  doc = "word_convert", dot = "word_convert", rtf = "word_convert",
+  odt = "word_convert", wps = "word_convert", wpt = "word_convert",
+  pptx = "pres_ooxml", ppsx = "pres_ooxml",
+  ppt = "pres_convert", pps = "pres_convert", odp = "pres_convert",
+  pdf = "pdf",
+}
+local function doclens_is_supported(path, include_pdf, include_pres)
+  if type(path) ~= "string" then return false end
+  local ext = path:match("%.([^.]+)$")
+  if not ext then return false end
+  ext = ext:lower()
+  local kind = DOCLENS_KIND_BY_EXT[ext]
+  if not kind then return false end
+  if kind == "pdf" then return include_pdf ~= false, ext end
+  if kind == "pres_ooxml" or kind == "pres_convert" then
+    return include_pres ~= false, ext
+  end
+  return true, ext
+end
+
 
 config.plugins.doclens = common.merge({
   enabled = true,
@@ -73,7 +119,7 @@ end
 ---@param source? '"internal"'|'"os"'
 ---@return '"reading"'|'"exact"'
 local function resolve_open_mode(path, source)
-  local _, ext = DocLensView.is_supported(path, true, true)
+  local _, ext = doclens_is_supported(path, true, true)
   if ext == "pdf" then
     return "exact"
   end
@@ -93,7 +139,7 @@ end
 local function find_existing_view(abs_path)
   local target_k = norm_key(abs_path)
   for _, v in ipairs(core.root_view.root_node:get_children()) do
-    if v:is(DocLensView) and v.path and norm_key(v.path) == target_k then
+    if v:is(doclens_view()) and v.path and norm_key(v.path) == target_k then
       return v, core.root_view.root_node:get_node_for_view(v)
     end
   end
@@ -132,7 +178,7 @@ local function open_document(filename, opts)
   if opts.show_revisions ~= nil then
     show_rev = opts.show_revisions == true
   end
-  local view = DocLensView(abs_path, {
+  local view = doclens_view()(abs_path, {
     mode = mode,
     show_revisions = show_rev,
     on_mode_changed = save_last_mode,
@@ -156,25 +202,28 @@ local function consume_cli_os_flag(filename)
   return is_cli_os == true
 end
 
+local host_compat = host_compat_mod()
 host_compat.install({
   is_enabled = function() return cfg.enabled == true end,
-  is_supported = function(filename) return DocLensView.is_supported(filename, cfg.handle_pdf, cfg.handle_presentations) end,
+  is_supported = function(filename) return doclens_is_supported(filename, cfg.handle_pdf, cfg.handle_presentations) end,
   open_document = open_document,
-  from_state = DocLensView.from_state,
+  from_state = function(state) return doclens_view().from_state(state) end,
   consume_cli_os_flag = consume_cli_os_flag,
   to_abs_normalized = to_abs_normalized,
 })
 
 host_compat.register_shutdown(function()
-  if core.root_view and core.root_view.root_node then
+  local View = package.loaded["plugins.doclens.view"]
+  if View and core.root_view and core.root_view.root_node then
     for _, v in ipairs(core.root_view.root_node:get_children()) do
-      if v:is(DocLensView) and v.dispose then
+      if v:is(View) and v.dispose then
         pcall(v.dispose, v)
       end
     end
   end
-  if type(exact_backend.shutdown_worker) == "function" then
-    pcall(exact_backend.shutdown_worker)
+  local eb = package.loaded["plugins.doclens.exact_backend"]
+  if eb and type(eb.shutdown_worker) == "function" then
+    pcall(eb.shutdown_worker)
   end
 end)
 
@@ -186,16 +235,23 @@ end)
 local host_on_event = core.on_event
 function core.on_event(event, ...)
   local key = (...)
-  if event == "keypressed" and key == "space" then
-    DocLensView.space_down = true
-  elseif (event == "keyreleased" and key == "space") or event == "focuslost" then
-    DocLensView.space_down = false
+  if (event == "keypressed" and key == "space")
+     or (event == "keyreleased" and key == "space") or event == "focuslost" then
+    local View = package.loaded["plugins.doclens.view"]
+    if View then
+      View.space_down = (event == "keypressed" and key == "space") or nil
+    end
   end
   return host_on_event(event, ...)
 end
 
+local function is_doclens_class(view)
+  local View = package.loaded["plugins.doclens.view"]
+  return View ~= nil and view ~= nil and view:is(View)
+end
+
 local function active_doclens()
-  if core.active_view and core.active_view:is(DocLensView) then
+  if core.active_view and is_doclens_class(core.active_view) then
     return true, core.active_view
   end
   return false
@@ -213,13 +269,13 @@ command.add(active_doclens, {
   ["doclens:next-page"] = function(v) v:next_page() end,
   ["doclens:prev-page"] = function(v) v:prev_page() end,
   ["doclens:open-external"] = function(v)
-    if v.path then DocLensView.open_in_system(v.path) end
+    if v.path then doclens_view().open_in_system(v.path) end
   end,
   ["doclens:open-with"] = function(v)
-    if v.path then DocLensView.open_with_other_app(v.path) end
+    if v.path then doclens_view().open_with_other_app(v.path) end
   end,
   ["doclens:reveal-in-folder"] = function(v)
-    if v.path then DocLensView.reveal_in_folder(v.path) end
+    if v.path then doclens_view().reveal_in_folder(v.path) end
   end,
 })
 
@@ -274,7 +330,7 @@ end, {
 
 command.add(nil, {
   ["doclens:clear-cache"] = function()
-    local res = exact_backend.clear_cache() or {}
+    local res = exact_backend_mod().clear_cache() or {}
     if (res.skipped_active or 0) > 0 then
       core.log("DocLens cache cleared (%d removed, %d open tab(s) kept).", res.removed_dirs or 0, res.skipped_active)
     else
@@ -341,7 +397,7 @@ if config.plugins.treeview ~= false then
       local item = TreeView:get_context_item()
       if (core.active_view == TreeView or tv_menu.show_context_menu)
          and item and item.type == "file"
-         and DocLensView.is_supported(item.abs_filename, false, cfg.handle_presentations)
+         and doclens_is_supported(item.abs_filename, false, cfg.handle_presentations)
       then
         return item
       end
@@ -366,12 +422,14 @@ end
 
 if core.status_view and core.status_view.add_item then
   core.status_view:add_item({
-    predicate = DocLensView,
+    predicate = function()
+      return core.active_view ~= nil and is_doclens_class(core.active_view)
+    end,
     name = "doclens:details",
     alignment = StatusView.Item.LEFT,
     get_item = function()
       local v = core.active_view
-      if not (v and v:is(DocLensView)) then return {} end
+      if not (v and is_doclens_class(v)) then return {} end
       local mode_label = v.is_pdf and "PDF" or (v.mode == "exact" and "Exact Layout" or "Reading Mode")
       if v.mode == "exact" and v.exact_ready and #v.exact_pages > 0 then
         local count_fmt = v.is_presentation and "Slide %d/%d" or "Page %d/%d"
@@ -476,7 +534,10 @@ config.plugins.doclens.config_spec = {
     path = "preload_exact_in_reading",
     type = "toggle",
     default = false,
-    on_apply = function(value) DocLensView.update_acceleration_setting("preload", value) end,
+    on_apply = function(value)
+      local V = package.loaded["plugins.doclens.view"]
+      if V then V.update_acceleration_setting("preload", value) end
+    end,
   },
   {
     label = "Warm Private Word Runtime / 预热私有 Word 进程",
@@ -484,7 +545,10 @@ config.plugins.doclens.config_spec = {
     path = "warm_word_runtime",
     type = "toggle",
     default = false,
-    on_apply = function(value) if value ~= true then exact_backend.drop_word_retention() end end,
+    on_apply = function(value)
+      local eb = package.loaded["plugins.doclens.exact_backend"]
+      if value ~= true and eb then eb.drop_word_retention() end
+    end,
   },
   {
     label = "Exact Layout Text Layer / 准确格式透明文字层",
@@ -492,7 +556,10 @@ config.plugins.doclens.config_spec = {
     path = "exact_text_layer",
     type = "toggle",
     default = true,
-    on_apply = function(value) DocLensView.update_acceleration_setting("text_layer", value) end,
+    on_apply = function(value)
+      local V = package.loaded["plugins.doclens.view"]
+      if V then V.update_acceleration_setting("text_layer", value) end
+    end,
   },
   {
     label = "Persist Home Preview Cache / 持久化首页预览缓存",
@@ -575,15 +642,20 @@ config.plugins.doclens.config_spec = {
   },
 }
 
-core.add_thread(function()
-  coroutine.yield(3.0)
-  pcall(exact_backend.prune_disk_cache)
-end)
-
-return {
-  View = DocLensView,
+local mod = {
   open = open_document,
   resolve_open_mode = resolve_open_mode,
   open_as_raw_text = host_compat.open_raw_file,
-  clear_cache = exact_backend.clear_cache,
+  clear_cache = function() return exact_backend_mod().clear_cache() end,
 }
+setmetatable(mod, {
+  __index = function(t, k)
+    if k == "View" then
+      local V = doclens_view()
+      rawset(t, "View", V)
+      return V
+    end
+    return nil
+  end,
+})
+return mod
