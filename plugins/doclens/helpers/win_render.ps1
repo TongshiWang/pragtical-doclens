@@ -761,12 +761,45 @@ function Get-WordHeadingAnchors {
   return ,$out.ToArray()
 }
 
+function Get-ComServerBinary {
+  param([string]$ProgId)
+  try {
+    $progKey = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("$ProgId\CLSID")
+    $clsid = $null
+    if ($progKey) {
+      $clsid = [string]$progKey.GetValue('')
+      $progKey.Dispose()
+    }
+    $sub = if ($clsid) { "CLSID\$clsid\LocalServer32" } else { "$ProgId\LocalServer32" }
+    foreach ($view in @('Registry64', 'Registry32')) {
+      $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
+      $k = $base.OpenSubKey("SOFTWARE\Classes\$sub")
+      if ($k) { $v = [string]$k.GetValue(''); $k.Dispose(); $base.Dispose(); if ($v) { return $v } }
+      $base.Dispose()
+    }
+    # HKEY_CLASSES_ROOT merges HKCU overrides over HKLM (where WPS often hijacks Word.Application)
+    $merged = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("CLSID\$clsid\LocalServer32")
+    if (-not $merged) { $merged = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("$ProgId\LocalServer32") }
+    if ($merged) { $v = [string]$merged.GetValue(''); $merged.Dispose(); return $v }
+  } catch {}
+  return ''
+}
+
+function Test-IsWpsComTarget {
+  param([string]$ProgId, [string]$AppPath)
+  if ($ProgId -match '(?i)WPS') { return $true }
+  $serverBin = Get-ComServerBinary $ProgId
+  if ($serverBin -match '(?i)[\\/]wps\.exe|wpsoffice') { return $true }
+  if ($AppPath -and $AppPath -match '(?i)wps') { return $true }
+  return $false
+}
+
 function Enforce-MacroSecurity {
   param(
     $App,
     [string]$ProgId
   )
-  [bool]$isMsOffice = ($ProgId -eq 'Word.Application' -or $ProgId -eq 'PowerPoint.Application')
+  [bool]$isMsOffice = ($ProgId -eq 'Word.Application' -or $ProgId -eq 'PowerPoint.Application') -and (-not (Test-IsWpsComTarget -ProgId $ProgId -AppPath ([string]$App.Path)))
   try {
     $App.AutomationSecurity = 3
     $actual = [string]$App.AutomationSecurity
@@ -846,10 +879,17 @@ function Invoke-OfficeComExport {
   )
   $script:DocAnchors = @()
   $script:AnchorsMs = 0.0
-  $procNames = Get-ComProcessNames -ProgId $ProgId -Family 'word'
+  $isWpsTarget = ($null -eq $PrivateApp) -and (Test-IsWpsComTarget -ProgId $ProgId -AppPath '')
+  $trackProgId = if ($isWpsTarget) { 'KWPS.Application' } else { $ProgId }
+  $procNames = Get-ComProcessNames -ProgId $trackProgId -Family 'word'
   $beforePids = if ($null -eq $PrivateApp) { Get-ComProcessSnapshot -ProcessNames $procNames } else { @() }
-  if ($ProgId -like '*WPS*' -and $beforePids.Count -gt 0) {
-    throw 'Refusing to automate a running desktop WPS instance'
+  if ($isWpsTarget -or $ProgId -like '*WPS*') {
+    # Only an interactive desktop WPS window must never be automated. Headless
+    # /Automation processes left by other tools or our own prior jobs do not block.
+    $visibleWps = @(Get-Process -Name wps -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+    if ($visibleWps.Count -gt 0) {
+      throw 'Refusing to automate a running desktop WPS instance (visible window detected)'
+    }
   }
   $app = $null
   $docs = $null
@@ -888,8 +928,15 @@ function Invoke-OfficeComExport {
       $afterPids = Get-ComProcessSnapshot -ProcessNames $procNames
       $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
       $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
-      # Word is a single-use COM server; do not accept ambiguous activation.
-      if ($ownedPid -le 0 -or ($ProgId -eq 'Word.Application' -and $spawnedPids.Count -ne 1)) {
+      # Real Microsoft Word is a single-use COM server; WPS Prometheus spawns a host
+      # plus helper worker processes, and Word.Application may itself point to WPS.
+      if ($isWpsTarget -and $ProgId -eq 'Word.Application') {
+        $procNames = Get-ComProcessNames -ProgId 'KWPS.Application' -Family 'word'
+        $afterPids = Get-ComProcessSnapshot -ProcessNames $procNames
+        $spawnedPids = @($afterPids | Where-Object { $_ -notin $beforePids })
+        $ownedPid = Resolve-OwnedComPid -SpawnedPids $spawnedPids
+      }
+      if ($ownedPid -le 0 -or ($ProgId -eq 'Word.Application' -and -not $isWpsTarget -and $spawnedPids.Count -ne 1)) {
         $spawnedPids = @()
         throw 'Could not verify a private Office automation instance'
       }
